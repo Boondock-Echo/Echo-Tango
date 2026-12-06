@@ -1,0 +1,200 @@
+name: Publish firmware release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: Rolling beta or numbered release
+        required: true
+        type: choice
+        options:
+          - beta
+          - numbered
+      source_ref:
+        description: Branch, tag, or commit to build
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-firmware
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test TANGO and ECHO firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.metadata.outputs.commit }}
+      version: ${{ steps.metadata.outputs.version }}
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+    steps:
+      - name: Check out selected source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - name: Read firmware version
+        id: metadata
+        shell: bash
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: |
+          version="$(sed -nE 's/^[[:space:]]*#define[[:space:]]+FIRMWARE[[:space:]]+FIRMWARE_PREFIX[[:space:]]+"-([^"]+)".*$/\1/p' src/config.h)"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+[a-z]?)?$ ]]; then
+            echo "::error::Expected a version such as v2.0.0 or v2.0.0-beta.02e in src/config.h"
+            exit 1
+          fi
+          if [[ "$RELEASE_TYPE" == beta && "$version" != *-beta.* ]]; then
+            echo "::error::Rolling beta releases require a beta firmware version in src/config.h"
+            exit 1
+          fi
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Test firmware update logic
+        run: node --test scripts/test_firmware_update.js
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Compile both firmware variants and generate checksums
+        shell: bash
+        run: |
+          python -m pip install platformio==6.1.19
+          pio run --environment TANGO --environment ECHO
+          for product in TANGO ECHO; do
+            mkdir -p "release/$product"
+            cp ".pio/build/$product/firmware.bin" "release/$product/"
+            (
+              cd "release/$product"
+              test -s firmware.bin
+              sha256sum firmware.bin > firmware.bin.sha256
+            )
+          done
+
+      - name: Upload firmware build
+        id: artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish ${{ matrix.product }} GitHub release
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [TANGO, ECHO]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out built commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+
+      - name: Download firmware build
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/firmware-release
+
+      - name: Publish firmware assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ matrix.product }}
+          RELEASE_TYPE: ${{ inputs.release_type }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          ASSET_DIR: ${{ runner.temp }}/firmware-release/${{ matrix.product }}
+        run: |
+          (cd "$ASSET_DIR" && sha256sum --check firmware.bin.sha256)
+          model="${PRODUCT,,}"
+          title="$PRODUCT-$VERSION"
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=true
+          fi
+          assets=("$ASSET_DIR/firmware.bin" "$ASSET_DIR/firmware.bin.sha256")
+
+          release_state() {
+            gh release view "$1" --json isDraft,isImmutable,name
+          }
+
+          publish_rolling() {
+            local tag="$1" state previous ref="refs/tags/$1"
+            local notes="Firmware $title built from commit $COMMIT."
+            state="$(release_state "$tag" 2>/dev/null)" || state=
+            if [[ -n "$state" ]] && jq -e '.isImmutable' <<< "$state" >/dev/null; then
+              echo "::error::Release $tag is immutable and cannot be rolled forward"
+              return 1
+            fi
+            previous="$(git ls-remote --tags --refs origin "$ref" | cut -f1)"
+            git push --force-with-lease="$ref:$previous" origin "$COMMIT:$ref"
+            if [[ -n "$state" ]]; then
+              gh release upload "$tag" "${assets[@]}" --clobber
+              gh release edit "$tag" --title "$title" --notes "$notes" --draft=false \
+                --prerelease="$prerelease" --latest=false
+            else
+              gh release create "$tag" "${assets[@]}" --verify-tag --title "$title" \
+                --notes "$notes" --prerelease="$prerelease" --latest=false
+            fi
+          }
+
+          if [[ "$RELEASE_TYPE" == beta ]]; then
+            publish_rolling "beta-$model"
+            exit 0
+          fi
+
+          tag="${model^}_${VERSION}"
+          ref="refs/tags/$tag"
+          # Accept the original tag on a retry, including existing annotated tags.
+          existing_tag="$(git ls-remote --tags --refs origin "$ref")"
+          if [[ -n "$existing_tag" ]]; then
+            git fetch origin "$ref"
+            if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$COMMIT" ]]; then
+              echo "::error::Numbered tag $tag already points to a different commit"
+              exit 1
+            fi
+          else
+            git push origin "$COMMIT:$ref"
+          fi
+
+          if state="$(release_state "$tag" 2>/dev/null)"; then
+            if jq -e '.isDraft' <<< "$state" >/dev/null; then
+              gh release upload "$tag" "${assets[@]}" --clobber
+              gh release edit "$tag" --title "$title" --draft=false --prerelease="$prerelease"
+            elif [[ "$(jq -r '.name' <<< "$state")" != "$title" ]]; then
+              echo "::error::Numbered release $tag already exists with a different title"
+              exit 1
+            else
+              # Use the already-published binary if a previous run stopped before updating latest.
+              published_dir="$(mktemp -d)"
+              gh release download "$tag" --dir "$published_dir" \
+                --pattern firmware.bin --pattern firmware.bin.sha256
+              (cd "$published_dir" && sha256sum --check firmware.bin.sha256)
+              assets=("$published_dir/firmware.bin" "$published_dir/firmware.bin.sha256")
+            fi
+          else
+            gh release create "$tag" "${assets[@]}" --verify-tag --title "$title" \
+              --generate-notes --prerelease="$prerelease"
+          fi
+
+          if [[ "$prerelease" == false ]]; then
+            publish_rolling "latest-$model"
+          fi

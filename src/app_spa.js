@@ -452,6 +452,7 @@ const pageTemplates = {
             <button id="audio-set-defaults-btn" class="btn-secondary">\uD83D\uDD27 Set Defaults</button>
             <button id="audio-save-settings-btn" class="btn-primary">\uD83D\uDCBE Save Settings</button>
         </div>
+        <p id="audio-save-status" role="status" hidden></p>
         </div>
     `,
     'live-audio': `
@@ -3214,14 +3215,11 @@ function initAudioControls() {
                 let ch = 1;
                 if (rightEl && rightEl.checked) ch = 0;
                 else if (leftEl && leftEl.checked) ch = 1;
-                await saveAudioSetting('recordInputChannel', ch);
-                const response = await fetchWithRetry('/api/audio/save', { method: 'POST' }, 20000, 2);
-                const data = await response.json();
-                if (response.ok && jsonApiOk(data)) {
-                    await showInfoModal(data.message || 'Input channel saved.', 'Recorder');
-                } else {
-                    await showInfoModal(data.message || 'Failed to save input channel.', 'Recorder');
+                if (!await saveAudioSetting('recordInputChannel', ch)) {
+                    throw new Error('Failed to save input channel. Try Save Settings again.');
                 }
+                await persistAudioSettingsToDevice();
+                await showInfoModal('Input channel saved.', 'Recorder');
             } catch (e) {
                 console.error(e);
                 await showInfoModal('Error saving input channel.', 'Recorder');
@@ -3312,11 +3310,17 @@ function initAudioControls() {
                 return;
             }
             try {
+                await audioSettingWrites;
+                const previousEdits = [...pendingAudioSettings];
                 const response = await fetchWithRetry('/api/audio/defaults', {
                     method: 'POST'
                 }, 10000, 2);
                 const data = await response.json();
                 if (response.ok && jsonApiOk(data)) {
+                    for (const [setting, edit] of previousEdits) {
+                        if (pendingAudioSettings.get(setting) === edit) pendingAudioSettings.delete(setting);
+                    }
+                    if (pendingAudioSettings.size === 0) updateAudioSaveStatus('');
                     // Reload sliders from backend defaults
                     await loadAudioSettings();
                     await showInfoModal('Audio settings have been reset to defaults.', 'Audio Settings');
@@ -3333,7 +3337,7 @@ function initAudioControls() {
     const saveSettingsBtn = document.getElementById('audio-save-settings-btn');
     if (saveSettingsBtn) {
         saveSettingsBtn.addEventListener('click', async function() {
-            if (!await showConfirmModal('Save audio settings and push them to the server?', 'Save Audio Settings')) {
+            if (!await showConfirmModal('Save audio settings to this device?', 'Save Audio Settings')) {
                 return;
             }
             saveSettingsBtn.disabled = true;
@@ -3348,18 +3352,11 @@ function initAudioControls() {
                     else if (leftEl && leftEl.checked) ch = 1;
                     await saveAudioSetting('recordInputChannel', ch);
                 }
-                const response = await fetchWithRetry('/api/audio/save', {
-                    method: 'POST'
-                }, 20000, 2);
-                const data = await response.json();
-                if (response.ok && jsonApiOk(data)) {
-                    await showInfoModal(data.message || 'Audio settings saved and pushed to server.', 'Audio Settings');
-                } else {
-                    await showInfoModal(data.message || 'Failed to push audio settings to server.', 'Audio Settings');
-                }
+                await persistAudioSettingsToDevice();
+                await showInfoModal('Audio settings saved to the device.', 'Audio Settings');
             } catch (error) {
                 console.error('Error saving audio settings:', error);
-                await showInfoModal('Error saving audio settings.', 'Audio Settings');
+                await showInfoModal(error.message || 'Error saving audio settings.', 'Audio Settings');
             } finally {
                 saveSettingsBtn.disabled = false;
                 saveSettingsBtn.textContent = originalText;
@@ -3431,7 +3428,6 @@ async function applyMonitorInputChannel(ch) {
 }
 
 async function loadAudioSettings() {
-    if (connectionLost) return;
     try {
         const response = await fetchWithRetry('/api/audio/settings', {}, 8000, 2);
         if (!response.ok) throw new Error('Network response was not ok');
@@ -3455,8 +3451,8 @@ async function loadAudioSettings() {
             const slider = document.getElementById('max-recording-seconds');
             const value = document.getElementById('max-recording-seconds-value');
             if (slider) {
-                slider.value = seconds;
                 slider.max = maxMaxRecordingTime;
+                slider.value = seconds;
             }
             if (value) value.textContent = seconds;
         }
@@ -3523,59 +3519,104 @@ async function loadAudioSettings() {
         }
     } catch (error) {
         console.error('Error loading audio settings:', error);
+        if (pendingAudioSettings.size === 0) updateAudioSaveStatus('Could not read settings from the device.');
     }
 }
 
-async function saveAudioSetting(setting, value) {
-    if (connectionLost) return;
-    try {
-        let paramName = '';
-        let paramValue = value;
-        
-        if (setting === 'minRecordingSeconds') {
-            paramName = 'audio.minrecordingms';
-            paramValue = value * 1000; // Convert seconds to milliseconds
-        } else if (setting === 'maxRecordingSeconds') {
-            paramName = 'audio.maxrecordingms';
-            paramValue = value * 1000; // Convert seconds to milliseconds
-        } else if (setting === 'silenceThresholdMs') {
-            paramName = 'audio.silencethresholdms';
-            paramValue = value * 1000; // Convert seconds to milliseconds
-        } else if (setting === 'audioThreshold') {
-            paramName = 'audio.audiothreshold';
-        } else if (setting === 'preRecordMs') {
-            paramName = 'audio.prerecordms';
-            paramValue = value * 1000; // Convert seconds to milliseconds
-        } else if (setting === 'codecGainDb') {
-            paramName = 'audio.codecgain';
-        } else if (setting === 'recordInputChannel') {
-            if (!RECORD_INPUT_CHANNEL_SUPPORTED) return;
-            paramName = 'audio.recordinputchannel';
-            paramValue = parseInt(value, 10);
-        } else if (setting === 'discardEnabled') {
-            paramName = 'audio.discardSmallFilesEnabled';
-            paramValue = value ? 'true' : 'false';
-        } else if (setting === 'discardMillis') {
-            paramName = 'audio.discardSmallFilesMinMs';
-            paramValue = value * 1000; // Convert seconds to milliseconds
+const pendingAudioSettings = new Map();
+let audioSettingWrites = Promise.resolve();
+
+function updateAudioSaveStatus(message) {
+    const status = document.getElementById('audio-save-status');
+    if (status) {
+        status.textContent = message;
+        status.hidden = !message;
+    }
+}
+
+function saveAudioSetting(setting, value) {
+    const edit = { value };
+    pendingAudioSettings.set(setting, edit);
+    const write = audioSettingWrites.then(async () => {
+        if (pendingAudioSettings.get(setting) !== edit) return false;
+        try {
+            await writeAudioSetting(setting, value);
+            if (pendingAudioSettings.get(setting) === edit) pendingAudioSettings.delete(setting);
+            if (pendingAudioSettings.size === 0) updateAudioSaveStatus('');
+            return true;
+        } catch (error) {
+            console.error('Error saving audio setting:', error);
+            updateAudioSaveStatus(`Changes pending. Use Save Settings to retry. ${error.message}`);
+            return false;
         }
-        
-        if (!paramName) return;
-        
-        const response = await fetchWithRetry('/api/audio/settings', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({param: paramName, value: paramValue})
-        });
-        
-        if (!response.ok) throw new Error('Network response was not ok');
-        const data = await response.json();
-        
-        if (!jsonApiOk(data)) {
-            console.error('Failed to save audio setting:', data.message);
+    });
+    audioSettingWrites = write;
+    return write;
+}
+
+async function retryPendingAudioSettings() {
+    await audioSettingWrites;
+    for (const [setting, edit] of [...pendingAudioSettings]) {
+        if (pendingAudioSettings.get(setting) === edit) {
+            await saveAudioSetting(setting, edit.value);
         }
-    } catch (error) {
-        console.error('Error saving audio setting:', error);
+    }
+    if (pendingAudioSettings.size > 0) throw new Error('Some recording settings could not be saved.');
+}
+
+async function persistAudioSettingsToDevice() {
+    await retryPendingAudioSettings();
+    const response = await fetchWithRetry('/api/audio/save', { method: 'POST' }, 8000, 1);
+    const data = await response.json();
+    if (!response.ok || !jsonApiOk(data)) {
+        throw new Error(data.message || 'Failed to save audio settings to the device.');
+    }
+}
+
+async function writeAudioSetting(setting, value) {
+    let paramName = '';
+    let paramValue = value;
+
+    if (setting === 'minRecordingSeconds') {
+        paramName = 'audio.minrecordingms';
+        paramValue = value * 1000; // Convert seconds to milliseconds
+    } else if (setting === 'maxRecordingSeconds') {
+        paramName = 'audio.maxrecordingms';
+        paramValue = value * 1000; // Convert seconds to milliseconds
+    } else if (setting === 'silenceThresholdMs') {
+        paramName = 'audio.silencethresholdms';
+        paramValue = value * 1000; // Convert seconds to milliseconds
+    } else if (setting === 'audioThreshold') {
+        paramName = 'audio.audiothreshold';
+    } else if (setting === 'preRecordMs') {
+        paramName = 'audio.prerecordms';
+        paramValue = value * 1000; // Convert seconds to milliseconds
+    } else if (setting === 'codecGainDb') {
+        paramName = 'audio.codecgain';
+    } else if (setting === 'recordInputChannel') {
+        if (!RECORD_INPUT_CHANNEL_SUPPORTED) return;
+        paramName = 'audio.recordinputchannel';
+        paramValue = parseInt(value, 10);
+    } else if (setting === 'discardEnabled') {
+        paramName = 'audio.discardSmallFilesEnabled';
+        paramValue = value ? 'true' : 'false';
+    } else if (setting === 'discardMillis') {
+        paramName = 'audio.discardSmallFilesMinMs';
+        paramValue = value * 1000; // Convert seconds to milliseconds
+    }
+
+    if (!paramName) return;
+
+    const response = await fetchWithRetry('/api/audio/settings', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({param: paramName, value: paramValue})
+    });
+
+    const data = await response.json();
+
+    if (!response.ok || !jsonApiOk(data)) {
+        throw new Error(data.message || 'The device rejected the change.');
     }
 }
 

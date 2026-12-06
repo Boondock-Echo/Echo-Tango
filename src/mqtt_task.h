@@ -9,6 +9,8 @@
 #define FULL_PATH "http://api.boondock.cloud:7001/api/v2/getfile"
 
 void mqtt_task_begin();
+constexpr uint32_t kMqttTaskStackSize = 4096;
+extern TaskHandle_t mqttTaskHandle;
 
 // Cleared by RecordTask when a long-running MQTT command (e.g. play_cloud / play_transmit) finishes.
 void mqtt_clearCommandInProgress();

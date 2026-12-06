@@ -385,7 +385,7 @@ test automation, prefer `POST /api/cmd`.
 | `/api/cmd` | **Unified get/set endpoint** (see above) | 400, 422 |
 | `/api/audio/settings` | Set a single audio parameter | 400, 422 |
 | `/api/audio/defaults` | Reset audio settings to factory defaults | 500 |
-| `/api/audio/save` | Save + push audio settings | 500 |
+| `/api/audio/save` | Save audio settings locally and queue a background cloud push | 500 |
 | `/api/network/save` | Save WiFi network configuration | 400, 422, 500 |
 | `/api/advanced/reboot` | Reboot the device | — |
 | `/api/advanced/set-default` | Reset all settings to defaults | 500 |

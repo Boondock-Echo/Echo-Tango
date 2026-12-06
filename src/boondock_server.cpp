@@ -6,6 +6,10 @@
 #include <freertos/task.h>
 #include <esp_wifi.h>
 #include <esp_task_wdt.h>
+#include <esp_heap_caps.h>
+#include <lwip/sockets.h>
+#include <cerrno>
+#include <new>
 #include "sd_bus.h"
 #include <HTTPClient.h>
 #include <Update.h>
@@ -31,6 +35,7 @@
 #include "wifi_enterprise.h"
 #include "web_spa_html.h"
 #include "app_js_spa_gz.h"
+#include "health.h"
 #include "system_assets.h"
 #if defined(ECHO)
 #include "mqtt_task.h"
@@ -52,8 +57,78 @@ namespace
     String testConnectionMessage;
     String testConnectionIp;  // Store IP address after successful test connection
     
-    // Non-AP Mode Web Server
-    WebServer* mainWebServer = nullptr;
+    class DashboardWebServer final : public WebServer
+    {
+    public:
+        using WebServer::WebServer;
+
+        bool isListening() { return static_cast<bool>(_server); }
+
+        void sendAsset(const char *contentType, const char *data, size_t length)
+        {
+            constexpr size_t kWriteSliceBytes = 2048;
+            constexpr unsigned long kStallTimeoutMs = 3000;
+            constexpr unsigned long kResponseTimeoutMs = 10000;
+            constexpr unsigned long kWriteIntervalMs = 20;
+            String header;
+            _prepareHeader(header, 200, contentType, length);
+
+            const int fd = _currentClient.fd();
+            const unsigned long startedMs = millis();
+            unsigned long lastProgressMs = startedMs;
+            size_t headerSent = 0;
+            size_t bodySent = 0;
+            int sendError = 0;
+            while (fd >= 0 && bodySent < length)
+            {
+                const unsigned long now = millis();
+                if (now - startedMs >= kResponseTimeoutMs || now - lastProgressMs >= kStallTimeoutMs)
+                {
+                    if (sendError == 0)
+                        sendError = ETIMEDOUT;
+                    break;
+                }
+
+                const bool sendingHeader = headerSent < header.length();
+                size_t &sent = sendingHeader ? headerSent : bodySent;
+                const char *source = sendingHeader ? header.c_str() : data;
+                const size_t remaining = (sendingHeader ? header.length() : length) - sent;
+                // ESP32 can read these flash-mapped assets directly. Bound each send
+                // and yield between body writes to limit pressure on Wi-Fi TX buffers.
+                const ssize_t result = lwip_send(fd, source + sent, std::min(remaining, kWriteSliceBytes), MSG_DONTWAIT);
+                if (result > 0)
+                {
+                    sent += static_cast<size_t>(result);
+                    lastProgressMs = millis();
+                    sendError = 0;
+                    if (!sendingHeader && bodySent < length)
+                        delay(kWriteIntervalMs);
+                    continue;
+                }
+
+                sendError = result == 0 ? EPIPE : errno;
+                if (sendError != EAGAIN && sendError != EWOULDBLOCK && sendError != ENOBUFS &&
+                    sendError != ENOMEM && sendError != EINTR)
+                    break;
+                delay(kWriteIntervalMs);
+            }
+
+            if (bodySent != length)
+            {
+                _currentClient.stop();
+                logLocalWarnf("[Dashboard] Incomplete %s header=%zu/%u body=%zu/%zu elapsed_ms=%lu errno=%d "
+                              "dma_free=%zu dma_largest=%zu",
+                              uri().c_str(), headerSent, static_cast<unsigned>(header.length()), bodySent, length,
+                              millis() - startedMs, fd < 0 ? EBADF : sendError,
+                              heap_caps_get_free_size(MALLOC_CAP_DMA),
+                              heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+                return;
+            }
+            logDebugf("[Dashboard] Sent %s bytes=%zu elapsed_ms=%lu", uri().c_str(), length, millis() - startedMs);
+        }
+    };
+
+    DashboardWebServer* mainWebServer = nullptr;
     bool mainServerActive = false;
     
     // Async Web Server and WebSocket for real-time updates
@@ -1024,7 +1099,7 @@ static void handleMainSPA()
     // Prevent stale SPA caching across firmware updates.
     mainWebServer->sendHeader("Cache-Control", "no-store");
     // Prefer SD-cached SPA index if present.
-    if (isStorageModeSdCard())
+    if (SYSTEM_ASSETS_CDN_HOST[0] != '\0' && isStorageModeSdCard())
     {
         const String p = system_assets_localSpaIndexPath();
         if (p.length() > 0 && sd_bus::exists(p))
@@ -1039,8 +1114,7 @@ static void handleMainSPA()
         }
     }
 
-    String html = String(FPSTR(spaHtmlContent));
-    mainWebServer->send(200, "text/html", html);
+    mainWebServer->sendAsset("text/html", spaHtmlContent, sizeof(spaHtmlContent) - 1);
 }
 
 static void handleMainCSS()
@@ -1051,7 +1125,7 @@ static void handleMainCSS()
     // Prevent stale CSS caching across firmware updates.
     mainWebServer->sendHeader("Cache-Control", "no-store");
     // Prefer SD-cached CSS if present.
-    if (isStorageModeSdCard())
+    if (SYSTEM_ASSETS_CDN_HOST[0] != '\0' && isStorageModeSdCard())
     {
         const String p = system_assets_localSpaCssPath();
         if (p.length() > 0 && sd_bus::exists(p))
@@ -1066,8 +1140,7 @@ static void handleMainCSS()
         }
     }
 
-    String css = String(FPSTR(cssContent));
-    mainWebServer->send(200, "text/css", css);
+    mainWebServer->sendAsset("text/css", cssContent, sizeof(cssContent) - 1);
 }
 
 static void handleMainJS()
@@ -1078,7 +1151,7 @@ static void handleMainJS()
     // Prevent stale JS caching across firmware updates.
     mainWebServer->sendHeader("Cache-Control", "no-store");
     // Prefer SD-cached JS if present.
-    if (isStorageModeSdCard())
+    if (SYSTEM_ASSETS_CDN_HOST[0] != '\0' && isStorageModeSdCard())
     {
         const String p = system_assets_localSpaJsPath();
         if (p.length() > 0 && sd_bus::exists(p))
@@ -1095,14 +1168,8 @@ static void handleMainJS()
 
     mainWebServer->sendHeader("Content-Encoding", "gzip");
     mainWebServer->sendHeader("Vary", "Accept-Encoding");
-    // WebServer::send_P() treats its PROGMEM payload as text on some versions
-    // of Arduino-ESP32. A gzip stream contains NUL bytes, so send the headers
-    // first and then write the explicitly sized binary payload.
-    mainWebServer->setContentLength(appJsSpaGzipLength);
-    mainWebServer->send(200, "application/javascript", "");
-    mainWebServer->sendContent_P(reinterpret_cast<PGM_P>(appJsSpaGzip),
-                                 appJsSpaGzipLength);
-
+    mainWebServer->sendAsset("application/javascript", reinterpret_cast<const char *>(appJsSpaGzip),
+                             appJsSpaGzipLength);
 }
 
 static void handleMainDeviceInfo()
@@ -2219,22 +2286,13 @@ static void handleMainAudioSave()
         return;
     }
     
-    // Push current settings to server using existing helper
-    String maskedJson = settings_getMaskedJsonForServer();
-    bool pushed = network_pushSettingsToServer(maskedJson);
-    
-    if (pushed)
-    {
-        DynamicJsonDocument responseDoc(256);
-        responseDoc["saved"] = true;
-        responseDoc["pushed"] = true;
-        apiOk(mainWebServer, responseDoc);
-    }
-    else
-    {
-        apiError(mainWebServer, 500, API_ERR_INTERNAL,
-                 "settings saved locally, but push to server failed");
-    }
+    // Let maintenance push the settings without blocking the local HTTP server.
+    health_requestSettingsPush();
+    DynamicJsonDocument responseDoc(128);
+    responseDoc["saved"] = true;
+    responseDoc["pushed"] = false;
+    responseDoc["pushQueued"] = true;
+    apiOk(mainWebServer, responseDoc);
 }
 
 #if defined(ECHO)
@@ -2509,7 +2567,11 @@ static void handleMainAudioSettingsSave()
     if (success)
     {
         settings_clearDebounce();
-        settings_save();
+        if (!settings_save())
+        {
+            apiError(mainWebServer, 500, API_ERR_INTERNAL, settings_getLastError());
+            return;
+        }
         DynamicJsonDocument resp(256);
         resp["success"] = true;
         resp["param"] = param;
@@ -3924,7 +3986,12 @@ static void setupMainWebServer()
         delete mainWebServer;
     }
     
-    mainWebServer = new WebServer(80);
+    mainWebServer = new (std::nothrow) DashboardWebServer(80);
+    if (!mainWebServer)
+    {
+        logLocalWarnf("[Dashboard] Could not allocate the HTTP server");
+        return;
+    }
     
     // Single Page Application - serve SPA HTML for all routes
     mainWebServer->on("/", HTTP_GET, []() { handleMainSPA(); });
@@ -4016,7 +4083,17 @@ static void setupMainWebServer()
     });
     
     mainWebServer->begin();
+    if (!mainWebServer->isListening())
+    {
+        const int listenError = errno;
+        // The Arduino WiFiServer may leave its socket open after bind/listen fails.
+        delete mainWebServer;
+        mainWebServer = nullptr;
+        logLocalWarnf("[Dashboard] Could not open port 80 errno=%d; retrying", listenError);
+        return;
+    }
     mainServerActive = true;
+    logInfof("[Dashboard] Listening at http://%s/", WiFi.localIP().toString().c_str());
     
     // Setup Async Web Server for WebSocket support
     if (asyncWebServer != nullptr)
@@ -4207,7 +4284,18 @@ void boondock_server_startMainMode()
         return; // Webserver disabled by user setting
     }
     
+    static bool attempted = false;
+    static unsigned long lastAttemptMs = 0;
+    constexpr unsigned long kListenerRetryMs = 5000;
+    const unsigned long now = millis();
+    if (attempted && now - lastAttemptMs < kListenerRetryMs)
+        return;
+
+    attempted = true;
+    lastAttemptMs = now;
     setupMainWebServer();
+    if (mainServerActive)
+        attempted = false;
 }
 
 void boondock_server_loop()

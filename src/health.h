@@ -11,6 +11,7 @@ extern SystemHealthMetrics g_healthMetrics;
 
 // Maintenance task function
 void maintenanceTask(void *pvParameters);
+void health_requestSettingsPush();
 
 // Update task health metrics for a specific task
 void updateTaskHealthMetrics(TaskHealthMetrics& metrics, TaskHandle_t taskHandle, const char* taskName, uint32_t allocatedStackSize);
@@ -25,7 +26,7 @@ MutexMetrics health_getMutexMetrics();
 NetworkQualityMetrics health_getNetworkQualityMetrics();
 
 // Get storage health metrics
-StorageHealthMetrics health_getStorageHealthMetrics();
+StorageHealthMetrics health_getStorageHealthMetrics(bool refresh = true);
 
 // Get endpoint health metrics (for specific endpoint index)
 EndpointHealthMetrics health_getEndpointHealthMetrics(size_t endpointIndex);

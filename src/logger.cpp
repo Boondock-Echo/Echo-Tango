@@ -573,7 +573,8 @@ namespace
         }
     }
 
-    void dispatchLog(const String &text, bool newline, bool ignoreSerial, LogLevel level = LogLevel::INFO)
+    void dispatchLog(const String &text, bool newline, bool ignoreSerial, LogLevel level = LogLevel::INFO,
+                     bool sendCloudEvent = true)
     {
         // Check if we should write to serial (unless explicitly ignored)
         if (!ignoreSerial && shouldLogToSerial(level))
@@ -596,7 +597,7 @@ namespace
             (text.indexOf("Event API") != -1 && (text.indexOf("returned") != -1 || text.indexOf("error") != -1));
         
         if ((level == LogLevel::FATAL || level == LogLevel::ERROR || level == LogLevel::WARNING) &&
-            !isEventFailureMessage)
+            sendCloudEvent && !isEventFailureMessage)
         {
             String eventType;
             if (level == LogLevel::FATAL)
@@ -761,6 +762,17 @@ void logWarnf(const char *format, ...)
 
     buffer[kPrintfScratchSize - 1] = '\0';
     dispatchLog(String(buffer), true, false, LogLevel::WARNING);
+}
+
+void logLocalWarnf(const char *format, ...)
+{
+    char buffer[kPrintfScratchSize];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+
+    dispatchLog(String(buffer), true, false, LogLevel::WARNING, false);
 }
 
 

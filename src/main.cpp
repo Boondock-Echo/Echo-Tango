@@ -2,6 +2,7 @@
 
 #include <ArduinoJson.h>
 #include <SD_MMC.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <cstdio>
@@ -87,9 +88,73 @@ namespace
         uint32_t largestBlockHistory[5] = {0};
         size_t historyIndex = 0;
         bool historyFilled = false;
-        unsigned long lastWarningMs = 0;
     };
     MemoryTrend g_memoryTrend = {};
+
+    void emitMemoryRebootSnapshot(const char *reason, bool heapIntegrity)
+    {
+        // Use the samples that triggered the reboot, before cleanup can change them.
+        // Bypass the regular logger here: it allocates Strings and can write to SD.
+        const MemoryTrend &trend = g_memoryTrend;
+        constexpr size_t historyCapacity = sizeof(trend.heapFreeHistory) / sizeof(trend.heapFreeHistory[0]);
+        const size_t count = trend.historyFilled ? historyCapacity : trend.historyIndex;
+        const size_t oldest = trend.historyFilled ? trend.historyIndex : 0;
+        const size_t latest = (trend.historyIndex + historyCapacity - 1) % historyCapacity;
+
+        const StorageHealthMetrics storage = health_getStorageHealthMetrics(false);
+        char message[160];
+        snprintf(message, sizeof(message),
+                 "[SafetyReboot] %s: free_heap=%lu min_free_heap=%lu largest_block=%lu bytes",
+                 reason, static_cast<unsigned long>(trend.heapFreeHistory[latest]),
+                 static_cast<unsigned long>(trend.minFreeHeapHistory[latest]),
+                 static_cast<unsigned long>(trend.largestBlockHistory[latest]));
+
+        StaticJsonDocument<JSON_OBJECT_SIZE(24) + 3 * JSON_ARRAY_SIZE(historyCapacity)> doc;
+        doc["ty"] = "error";
+        doc["ev"] = "memory_reboot_snapshot";
+        doc["ms"] = static_cast<const char *>(message);
+        doc["uptime_ms"] = millis();
+        doc["heap_integrity_ok"] = heapIntegrity;
+        doc["critical_free_heap_bytes"] = MEMORY_CRITICAL_HEAP_FREE_KB * 1024;
+        doc["critical_min_free_heap_bytes"] = MEMORY_CRITICAL_MIN_FREE_HEAP_KB * 1024;
+        doc["critical_largest_block_bytes"] = MEMORY_CRITICAL_LARGEST_BLOCK_KB * 1024;
+        doc["heap_sample_interval_ms"] = MEMORY_MONITOR_INTERVAL_MS;
+        doc["free_psram_bytes"] = ESP.getFreePsram();
+        doc["largest_internal_block_bytes"] = ESP.getMaxAllocHeap();
+        doc["dma_free_bytes"] = heap_caps_get_free_size(MALLOC_CAP_DMA);
+        doc["dma_largest_block_bytes"] = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+        doc["recording"] = recorder_isRecording();
+        doc["uploading"] = networkHandler_isUploading();
+        doc["wifi_connected"] = WiFi.isConnected();
+        doc["cloud_path_ok"] = network_isCloudPathOk();
+        doc["sd_read_errors"] = storage.readErrorCount;
+        doc["sd_write_errors"] = storage.writeErrorCount;
+        doc["mc"] = getDeviceId().c_str();
+        doc["si"] = getSessionId().c_str();
+        JsonArray freeHistory = doc.createNestedArray("free_heap_bytes");
+        JsonArray minHistory = doc.createNestedArray("min_free_heap_bytes");
+        JsonArray largestHistory = doc.createNestedArray("largest_block_bytes");
+        for (size_t i = 0; i < count; ++i)
+        {
+            const size_t index = (oldest + i) % historyCapacity;
+            freeHistory.add(trend.heapFreeHistory[index]);
+            minHistory.add(trend.minFreeHeapHistory[index]);
+            largestHistory.add(trend.largestBlockHistory[index]);
+        }
+
+        char line[1024];
+        const size_t length = serializeJson(doc, line, sizeof(line) - 1);
+        if (!doc.overflowed() && length < sizeof(line) - 1)
+        {
+            line[length] = '\n';
+            Serial.write(reinterpret_cast<const uint8_t *>(line), length + 1);
+        }
+        else
+        {
+            Serial.println(message);
+        }
+        Serial.flush();
+    }
 
     void logResetReason()
     {
@@ -176,32 +241,31 @@ void checkMemorySafety()
         g_memoryTrend.historyFilled = true;
     }
     
+    const char *reason = nullptr;
+    static bool previousPressure = false;
     if (!heapIntegrity)
     {
-        performMemoryCleanup();
-        system_safetyReboot("heap_corruption");
-        return;
+        reason = "heap_corruption";
     }
-    
-    if (heapFree < kCriticalHeapFree)
+    else if (heapFree < kCriticalHeapFree)
     {
-        performMemoryCleanup();
-        system_safetyReboot("low_heap_free");
-        return;
+        reason = "low_heap_free";
     }
-    
-    if (minFreeHeap < kCriticalMinFreeHeap)
+    else if (largestFreeBlock < kCriticalLargestBlock)
     {
-        performMemoryCleanup();
-        system_safetyReboot("low_min_free_heap");
-        return;
+        reason = "severe_fragmentation";
     }
-    
-    if (largestFreeBlock < kCriticalLargestBlock)
+
+    // A healthy heap can dip while Wi-Fi and TCP buffers are in use. Confirm
+    // current pressure at the next sample. The lifetime minimum cannot recover.
+    const bool shouldReboot = reason != nullptr &&
+        (!heapIntegrity || heapFree < kCriticalMinFreeHeap || previousPressure);
+    previousPressure = reason != nullptr;
+    if (shouldReboot)
     {
+        emitMemoryRebootSnapshot(reason, heapIntegrity);
         performMemoryCleanup();
-        system_safetyReboot("severe_fragmentation");
-        return;
+        system_safetyReboot(reason);
     }
 }
 
@@ -744,7 +808,7 @@ void setup()
         BaseType_t ledTaskResult = xTaskCreatePinnedToCore(
             echoLedTask,
             "EchoLedTask",
-            4096,
+            kEchoLedTaskStackSize,
             nullptr,
             2,
             &echoLedTaskHandle,
@@ -758,7 +822,7 @@ void setup()
         BaseType_t keypadTaskResult = xTaskCreatePinnedToCore(
             echoKeypadTask,
             "EchoKeypadTask",
-            4096,
+            kEchoKeypadTaskStackSize,
             nullptr,
             1,
             &echoKeypadTaskHandle,
@@ -924,7 +988,7 @@ void setup()
         networkHandler_init();
         if (networkTaskHandle != nullptr)
         {
-            health_initTaskHealth(g_healthMetrics.uploadTaskHealth, "NetworkTask", networkTaskHandle, 16384);
+            health_initTaskHealth(g_healthMetrics.uploadTaskHealth, "NetworkTask", networkTaskHandle, kNetworkTaskStackSize);
         }
     }
 
@@ -1082,7 +1146,7 @@ void system_checkAndStartTasksIfWiFiConfigured()
             networkHandler_init();
             if (networkTaskHandle != nullptr)
             {
-                health_initTaskHealth(g_healthMetrics.uploadTaskHealth, "NetworkTask", networkTaskHandle, 16384);
+                health_initTaskHealth(g_healthMetrics.uploadTaskHealth, "NetworkTask", networkTaskHandle, kNetworkTaskStackSize);
             }
         }
         

@@ -1,9 +1,96 @@
 #include "sd_bus.h"
 
+#include <cstring>
+#include <esp_attr.h>
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <sdmmc_cmd.h>
+#include <soc/soc_memory_types.h>
+
+extern "C" esp_err_t __real_sdmmc_read_sectors(sdmmc_card_t *card, void *dst,
+                                              size_t startSector, size_t sectorCount);
+extern "C" esp_err_t __real_sdmmc_write_sectors(sdmmc_card_t *card, const void *src,
+                                               size_t startSector, size_t sectorCount);
+
+namespace
+{
+    // Reserve a DMA-capable sector buffer before the heap can fragment. Wrapping
+    // the SDK sector calls covers FatFS metadata I/O as well as file payloads.
+    DMA_ATTR uint8_t g_sdDmaSector[512];
+    StaticSemaphore_t g_sdDmaMutexStorage;
+    SemaphoreHandle_t g_sdDmaMutex = nullptr;
+
+    bool useReservedSdSector(const sdmmc_card_t *card, const void *buffer, size_t sectorCount)
+    {
+        return g_sdDmaMutex != nullptr && card != nullptr && buffer != nullptr &&
+               sectorCount != 0 && card->csd.sector_size > 0 &&
+               static_cast<size_t>(card->csd.sector_size) <= sizeof(g_sdDmaSector) &&
+               (!esp_ptr_dma_capable(buffer) || reinterpret_cast<uintptr_t>(buffer) % 4 != 0);
+    }
+
+    template<typename Byte, typename Transfer>
+    esp_err_t transferWithReservedSdSector(sdmmc_card_t *card, Byte *buffer,
+                                          size_t startSector, size_t sectorCount, Transfer transfer)
+    {
+        const size_t capacity = card->csd.capacity;
+        if (startSector >= capacity || sectorCount > capacity - startSector)
+        {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        if (xSemaphoreTake(g_sdDmaMutex, portMAX_DELAY) != pdTRUE)
+        {
+            return ESP_ERR_TIMEOUT;
+        }
+
+        const size_t sectorSize = card->csd.sector_size;
+        esp_err_t result = ESP_OK;
+        for (size_t i = 0; i < sectorCount; ++i)
+        {
+            result = transfer(card, buffer, startSector + i, sectorSize);
+            if (result != ESP_OK)
+            {
+                break;
+            }
+            buffer += sectorSize;
+        }
+        xSemaphoreGive(g_sdDmaMutex);
+        return result;
+    }
+}
+
+extern "C" esp_err_t __wrap_sdmmc_read_sectors(sdmmc_card_t *card, void *dst,
+                                              size_t startSector, size_t sectorCount)
+{
+    if (!useReservedSdSector(card, dst, sectorCount))
+    {
+        return __real_sdmmc_read_sectors(card, dst, startSector, sectorCount);
+    }
+    return transferWithReservedSdSector(card, static_cast<uint8_t *>(dst), startSector, sectorCount,
+        [](sdmmc_card_t *card, uint8_t *dst, size_t sector, size_t sectorSize) {
+            const esp_err_t result = __real_sdmmc_read_sectors(card, g_sdDmaSector, sector, 1);
+            if (result == ESP_OK)
+            {
+                std::memcpy(dst, g_sdDmaSector, sectorSize);
+            }
+            return result;
+        });
+}
+
+extern "C" esp_err_t __wrap_sdmmc_write_sectors(sdmmc_card_t *card, const void *src,
+                                               size_t startSector, size_t sectorCount)
+{
+    if (!useReservedSdSector(card, src, sectorCount))
+    {
+        return __real_sdmmc_write_sectors(card, src, startSector, sectorCount);
+    }
+    return transferWithReservedSdSector(card, static_cast<const uint8_t *>(src), startSector, sectorCount,
+        [](sdmmc_card_t *card, const uint8_t *src, size_t sector, size_t sectorSize) {
+            std::memcpy(g_sdDmaSector, src, sectorSize);
+            return __real_sdmmc_write_sectors(card, g_sdDmaSector, sector, 1);
+        });
+}
 
 namespace sd_bus
 {
@@ -52,6 +139,10 @@ namespace sd_bus
 
     void init()
     {
+        if (g_sdDmaMutex == nullptr)
+        {
+            g_sdDmaMutex = xSemaphoreCreateMutexStatic(&g_sdDmaMutexStorage);
+        }
         ensureMutex();
     }
 

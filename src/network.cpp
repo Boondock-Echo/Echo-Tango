@@ -1,13 +1,19 @@
 #include "network.h"
 
 #include <HTTPClient.h>
-#include <ESPmDNS.h>
+#include <mdns.h>
 #include "sd_bus.h"
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <esp_wifi.h>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
+#include <lwip/sockets.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <ArduinoJson.h>
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -37,11 +43,11 @@
 
 namespace
 {
-	constexpr unsigned long kMdnsRefreshIntervalMs = 5UL * 60UL * 1000UL;
 	constexpr unsigned long kMdnsRetryIntervalMs = 30UL * 1000UL;
 	unsigned long lastMdnsStartAttemptMs = 0;
 	bool mdnsResponderRunning = false;
 	IPAddress mdnsResponderIp;
+	char mdnsResponderHostname[MAX_HOSTNAME_LENGTH + 1] = {};
 
 	const String &getLocalHostname()
 	{
@@ -55,17 +61,30 @@ namespace
 		const String &hostname = getLocalHostname();
 		const bool wasRunning = mdnsResponderRunning;
 		lastMdnsStartAttemptMs = millis();
-		MDNS.end();
-		if (!MDNS.begin(hostname.c_str()))
+		mdns_free();
+		esp_err_t error = mdns_init();
+		if (error == ESP_OK)
+		{
+			error = mdns_hostname_set(hostname.c_str());
+			if (error == ESP_OK)
+			{
+				error = mdns_service_add(nullptr, "_http", "_tcp", 80, nullptr, 0);
+			}
+			if (error != ESP_OK)
+			{
+				mdns_free();
+			}
+		}
+		if (error != ESP_OK)
 		{
 			mdnsResponderRunning = false;
-			logWarnf("[mDNS] Failed to register %s.local", hostname.c_str());
+			logLocalWarnf("[mDNS] Failed to register %s.local", hostname.c_str());
 			return false;
 		}
 
-		MDNS.addService("http", "tcp", 80);
 		mdnsResponderRunning = true;
 		mdnsResponderIp = WiFi.localIP();
+		std::strncpy(mdnsResponderHostname, hostname.c_str(), sizeof(mdnsResponderHostname) - 1);
 		if (wasRunning)
 		{
 			logDebugf("[mDNS] Refreshed http://%s.local", hostname.c_str());
@@ -85,17 +104,22 @@ namespace
 		}
 
 		const unsigned long now = millis();
-		const unsigned long interval = mdnsResponderRunning
-			? kMdnsRefreshIntervalMs
-			: kMdnsRetryIntervalMs;
-		const bool ipChanged = mdnsResponderRunning && mdnsResponderIp != WiFi.localIP();
-		if (ipChanged || lastMdnsStartAttemptMs == 0 ||
-			(now - lastMdnsStartAttemptMs) >= interval)
+		if (mdnsResponderRunning)
 		{
-			// ESPmDNS has no responder-health API. Periodically rebuilding it both
-			// re-announces the records and recovers a responder that stopped replying.
-			startMdnsResponder();
+			if (mdnsResponderIp == WiFi.localIP() &&
+				std::strcmp(mdnsResponderHostname, appSettings.hostname) == 0)
+			{
+				return;
+			}
 		}
+		else if (lastMdnsStartAttemptMs != 0 && now - lastMdnsStartAttemptMs < kMdnsRetryIntervalMs)
+		{
+			return;
+		}
+
+		// Keep a working responder on a stable connection. Rebuilding it needs
+		// another contiguous SDK task stack and can fail while uploads use RAM.
+		startMdnsResponder();
 	}
 
 bool cloudPathMonitoringPaused()
@@ -130,12 +154,15 @@ static void wifiEmitStaTerminalSimple(const char *ev, const String &summaryLine)
 } // namespace
 
 // Cloud path health: TCP to API while STA reports connected (file scope; used by anonymous namespace helpers).
-static uint32_t g_cloudPathConsecutiveFailures = 0;
-static unsigned long g_cloudPathLastSuccessMs = 0;
+static std::atomic<uint32_t> g_cloudPathConsecutiveFailures{0};
+static std::atomic<unsigned long> g_cloudPathLastSuccessMs{0};
 static unsigned long g_cloudPathLastRecoveryMs = 0;
 static unsigned long g_cloudPathLastIdleProbeMs = 0;
-static unsigned long g_cloudPathBootMs = 0;
-static bool g_cloudPathFullRebootDue = false;
+static std::atomic<unsigned long> g_cloudPathBootMs{0};
+static std::atomic<bool> g_cloudPathFullRebootDue{false};
+// Only NetworkTask changes this streak. A successful TCP handshake alone does not clear it.
+static uint8_t g_cloudPathAudioStalls = 0;
+static constexpr uint8_t kAudioStallsBeforeRecovery = 2;
 
 void network_clearCloudPathFullRebootDue()
 {
@@ -221,7 +248,7 @@ namespace
 
 	bool wifiEverConnected = false;
 	bool wifiDisconnectLogged = false;
-	unsigned long wifiConnectedAtMs = 0;							  // Timestamp when WiFi last got IP address
+	std::atomic<unsigned long> wifiConnectedAtMs{0};				  // Timestamp when WiFi last got IP address
 	constexpr unsigned long kEventSendDelayAfterWiFiConnectMs = 3000; // Wait 3 seconds after WiFi connects before sending events
 
 	// Deferred WiFi event handling to avoid stack overflow in arduino_events task
@@ -236,7 +263,7 @@ namespace
 	DeferredWiFiEvent deferredWiFiEvent = {};
 
 	constexpr size_t kUploadChunkSize = UPLOAD_TCP_CHUNK_SIZE;
-	uint8_t uploadBuffer[kUploadChunkSize];
+	alignas(4) uint8_t uploadBuffer[kUploadChunkSize];
 
 	SemaphoreHandle_t uploadMutex = nullptr;
 
@@ -260,13 +287,46 @@ namespace
 		uint32_t eventCounter;
 #endif
 	};
-	QueueHandle_t eventQueue = nullptr;
+	std::atomic<QueueHandle_t> eventQueue{nullptr};
+	std::atomic_flag eventQueueStarting = ATOMIC_FLAG_INIT;
+	StaticQueue_t eventQueueControl;
+
+	QueueHandle_t ensureEventQueue()
+	{
+		QueueHandle_t queue = eventQueue.load();
+		if (queue != nullptr || eventQueueStarting.test_and_set())
+		{
+			return queue;
+		}
+
+		queue = eventQueue.load();
+		if (queue == nullptr)
+		{
+			const size_t bytes = kEventQueueSize * sizeof(EventQueueEntry);
+			auto *storage = static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+			if (storage != nullptr)
+			{
+				// The queue is task-only. Its control block stays in internal RAM.
+				queue = xQueueCreateStatic(kEventQueueSize, sizeof(EventQueueEntry), storage, &eventQueueControl);
+				if (queue == nullptr)
+				{
+					heap_caps_free(storage);
+				}
+			}
+			if (queue == nullptr)
+			{
+				queue = xQueueCreate(kEventQueueSize, sizeof(EventQueueEntry));
+			}
+			eventQueue.store(queue);
+		}
+		eventQueueStarting.clear();
+		return queue;
+	}
 
 #if defined(ECHO)
 	static unsigned long g_eventDroppedTooOld = 0;
 	static unsigned long g_eventDroppedNoTime = 0;
-	static unsigned long g_eventDroppedQueueFull = 0;
-	static uint32_t g_eventCounterSeq = 0;
+	static std::atomic<unsigned long> g_eventDroppedQueueFull{0};
 #endif
 
 	// Startup grace period for event send failures (suppress warnings for first 60 seconds)
@@ -274,9 +334,8 @@ namespace
 	constexpr unsigned long kEventSendFailureGracePeriodMs = 60000; // 60 seconds
 
 	// Circuit breaker constants
-	constexpr uint32_t kCircuitBreakerFailureThreshold = 10;	// Open after 10 consecutive failures
+	constexpr uint32_t kCircuitBreakerFailureThreshold = 3;
 	constexpr unsigned long kCircuitBreakerResetTimeMs = 60000; // Reset after 60 seconds
-	constexpr float kMinHealthScoreForCircuitBreaker = 20.0f;	// Open if health score < 20
 
 	constexpr uint8_t kApiFailureThreshold = 5;
 
@@ -318,6 +377,8 @@ namespace
 			g_endpointHealthMetrics[i].host = configured;
 			g_endpointHealthMetrics[i].healthScore = 100.0f;
 			g_endpointHealthMetrics[i].minResponseTimeMs = UINT32_MAX;
+			g_endpointHealthMetrics[i].consecutiveFailures = 0;
+			network_resetCircuitBreaker(i);
 		}
 	}
 
@@ -399,12 +460,88 @@ namespace
 		vTaskDelay(pdMS_TO_TICKS(backoffMs > 0 ? backoffMs : 1));
 	}
 
+	// Retain the socket error before closing the descriptor. WiFiClient::connect()
+	// can return after select() or SO_ERROR with errno still set to EINPROGRESS.
+	int connectApiSocket(WiFiClient &client, const char *host, uint16_t port,
+						 unsigned long timeoutMs, const char *&stage)
+	{
+		IPAddress address;
+		stage = "resolve";
+		if (!WiFi.hostByName(host, address))
+		{
+			return EHOSTUNREACH;
+		}
+
+		stage = "socket";
+		const int fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0)
+		{
+			return errno;
+		}
+		const auto fail = [fd](int error) {
+			close(fd);
+			return error;
+		};
+
+		stage = "nonblocking";
+		if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+		{
+			return fail(errno);
+		}
+		sockaddr_in remote = {};
+		remote.sin_family = AF_INET;
+		remote.sin_port = htons(port);
+		remote.sin_addr.s_addr = static_cast<uint32_t>(address);
+
+		stage = "connect";
+		if (lwip_connect(fd, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) < 0)
+		{
+			if (errno != EINPROGRESS)
+			{
+				return fail(errno);
+			}
+
+			stage = "select";
+			fd_set writable;
+			FD_ZERO(&writable);
+			FD_SET(fd, &writable);
+			timeval wait = {static_cast<long>(timeoutMs / 1000), static_cast<long>((timeoutMs % 1000) * 1000)};
+			const int ready = select(fd + 1, nullptr, &writable, nullptr, &wait);
+			if (ready <= 0)
+			{
+				return fail(ready == 0 ? ETIMEDOUT : errno);
+			}
+
+			stage = "so_error";
+			int socketError = 0;
+			socklen_t length = sizeof(socketError);
+			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length) < 0)
+			{
+				return fail(errno);
+			}
+			if (socketError != 0)
+			{
+				return fail(socketError);
+			}
+		}
+
+		stage = "socket_options";
+		const timeval timeout = {static_cast<long>(timeoutMs / 1000), static_cast<long>((timeoutMs % 1000) * 1000)};
+		if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 ||
+			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+			fcntl(fd, F_SETFL, 0) < 0)
+		{
+			return fail(errno);
+		}
+		client = WiFiClient(fd);
+		return 0;
+	}
+
 	// Helper function to connect WiFiClient with watchdog feeding and retry logic
 	// Returns true if connection successful, false otherwise
-	// maxRetries: Maximum number of connection attempts (default: 1 to avoid long blocking)
-	// connectionTimeoutMs: Timeout per connection attempt in milliseconds (default: 3000)
+	// The timeout applies to each connection attempt.
 	bool connectWiFiClientWithRetry(WiFiClient &client, const char *host, uint16_t port,
-									uint8_t maxRetries = 1, unsigned long connectionTimeoutMs = 3000)
+									const char *operation, uint8_t maxRetries, unsigned long connectionTimeoutMs)
 	{
 		for (uint8_t attempt = 0; attempt < maxRetries; ++attempt)
 		{
@@ -412,43 +549,25 @@ namespace
 			esp_task_wdt_reset();
 
 			unsigned long attemptStartMs = millis();
-			// The connect overload takes milliseconds. WiFiClient::setTimeout takes seconds.
-			errno = 0;
-			bool connected = client.connect(host, port, connectionTimeoutMs);
-			const int savedErrno = errno;
+			const char *stage = nullptr;
+			const int connectError = connectApiSocket(client, host, port, connectionTimeoutMs, stage);
+			const unsigned long elapsedMs = millis() - attemptStartMs;
 
 			// Feed watchdog immediately after connection attempt
 			esp_task_wdt_reset();
 
-			if (connected)
+			if (connectError == 0)
 			{
-				logDebugf("[Network] Successfully connected to %s:%u (attempt %u/%u, elapsed: %lums)",
-						  maskHostnameForLogging(host), port, attempt + 1, maxRetries,
-						  millis() - attemptStartMs);
+				logDebugf("[Network] Successfully connected to %s:%u operation=%s attempt=%u/%u elapsed_ms=%lu",
+						  maskHostnameForLogging(host), port, operation, attempt + 1, maxRetries, elapsedMs);
 				network_recordCloudPathConnectResult(true);
 				return true;
 			}
 
-			// Connection failed — write error is often 0 on failed TCP connect; errno is more informative.
-			const int lastError = client.getWriteError();
-			String errorMsg;
-			if (lastError != 0)
-			{
-				errorMsg = "write_err=" + String(lastError);
-			}
-			else if (savedErrno != 0)
-			{
-				errorMsg = "errno=" + String(savedErrno);
-			}
-			else
-			{
-				errorMsg = "tcp_fail";
-			}
-
-			// Connection failed - log the failure immediately as error
-			// Log every failure to catch all connection issues
-			logErrorf("[Network] Connection error to %s:%u (attempt %u/%u, timeout: %lums) - %s",
-					  maskHostnameForLogging(host), port, attempt + 1, maxRetries, connectionTimeoutMs, errorMsg.c_str());
+			logLocalWarnf("[Network] Connection error to %s:%u operation=%s attempt=%u/%u elapsed_ms=%lu "
+						  "timeout_ms=%lu stage=%s errno=%d",
+						  maskHostnameForLogging(host), port, operation, attempt + 1, maxRetries, elapsedMs,
+						  connectionTimeoutMs, stage, connectError);
 
 			delayAfterTcpConnectFailure(attempt, maxRetries);
 		}
@@ -589,7 +708,7 @@ namespace
 
 	// Fill outIndices with healthy endpoint indices in random order (Fisher-Yates shuffle).
 	// When Custom (slot 3) is enabled and valid, use only slot 3 for all API. Otherwise use regions 0,1,2.
-	void getHealthyEndpointIndicesRandomOrder(size_t *outIndices, size_t maxCount, size_t &outCount)
+	void getHealthyEndpointIndices(size_t *outIndices, size_t maxCount, size_t &outCount, bool shuffle = true)
 	{
 		ensureApiEndpoints();
 		outCount = 0;
@@ -617,7 +736,7 @@ namespace
 				continue;
 			outIndices[outCount++] = i;
 		}
-		for (size_t i = outCount; i > 1; --i)
+		for (size_t i = outCount; shuffle && i > 1; --i)
 		{
 			size_t j = static_cast<size_t>(random(i));
 			size_t tmp = outIndices[j];
@@ -630,12 +749,22 @@ namespace
 	{
 		WiFiClient c;
 		esp_task_wdt_reset();
+		const unsigned long startMs = millis();
+		errno = 0;
 		const bool ok = c.connect(CLOUD_PATH_SECONDARY_PROBE_HOST, CLOUD_PATH_SECONDARY_PROBE_PORT,
 								  CLOUD_PATH_SECONDARY_PROBE_TIMEOUT_MS);
+		const int probeErrno = errno;
+		const unsigned long elapsedMs = millis() - startMs;
 		esp_task_wdt_reset();
 		if (ok)
 		{
 			c.stop();
+		}
+		else
+		{
+			logLocalWarnf("[Network] Secondary WAN probe failed host=%s port=%u elapsed_ms=%lu timeout_ms=%lu errno=%d",
+					 CLOUD_PATH_SECONDARY_PROBE_HOST, CLOUD_PATH_SECONDARY_PROBE_PORT, elapsedMs,
+					 CLOUD_PATH_SECONDARY_PROBE_TIMEOUT_MS, probeErrno);
 		}
 		return ok;
 	}
@@ -681,55 +810,67 @@ namespace
 			return;
 		}
 		WiFiClient client;
-		connectWiFiClientWithRetry(client, host, port, 1, 2000);
+		connectWiFiClientWithRetry(client, host, port, "idle_probe", 1, 2000);
 	}
 
-	void cloudPathMaybeRecover(unsigned long nowMs)
+	bool cloudPathMaybeRecover(unsigned long nowMs)
 	{
 		if (!WiFi.isConnected() || WiFi.status() != WL_CONNECTED || networkHandler_isUploading())
 		{
-			return;
+			return false;
 		}
-		if (g_cloudPathConsecutiveFailures < CLOUD_PATH_FAILURE_THRESHOLD)
+		const bool stalled = g_cloudPathAudioStalls != 0;
+		const uint32_t failureCount = g_cloudPathConsecutiveFailures;
+		constexpr uint32_t kFailuresAfterStall = 3;
+		if (failureCount < (stalled ? kFailuresAfterStall : CLOUD_PATH_FAILURE_THRESHOLD) &&
+			g_cloudPathAudioStalls < kAudioStallsBeforeRecovery)
 		{
-			return;
+			return false;
 		}
 		if (g_cloudPathLastRecoveryMs != 0 &&
-			(nowMs - g_cloudPathLastRecoveryMs) < CLOUD_PATH_RECOVERY_MIN_INTERVAL_MS)
+			nowMs - g_cloudPathLastRecoveryMs < CLOUD_PATH_RECOVERY_MIN_INTERVAL_MS)
 		{
-			return;
+			return false;
 		}
-		if (g_cloudPathLastSuccessMs > 0)
+		const unsigned long lastSuccess = g_cloudPathLastSuccessMs;
+		if (lastSuccess > 0)
 		{
-			if ((nowMs - g_cloudPathLastSuccessMs) < CLOUD_PATH_MIN_TIME_SINCE_LAST_SUCCESS_MS)
+			if (!stalled && (nowMs - lastSuccess) < CLOUD_PATH_MIN_TIME_SINCE_LAST_SUCCESS_MS)
 			{
-				return;
+				return false;
 			}
 		}
 		else
 		{
 			if (g_cloudPathBootMs > 0 && (nowMs - g_cloudPathBootMs) < CLOUD_PATH_BOOT_GRACE_MS)
 			{
-				return;
+				return false;
 			}
 		}
 
-		if (cloudPathSecondaryWanProbeOk())
+		if (!stalled && cloudPathSecondaryWanProbeOk())
 		{
 			logInfof("[Network] Cloud path recovery skipped: secondary probe OK (WAN reachable; likely API outage)");
-			g_cloudPathConsecutiveFailures = 0;
-			return;
+			g_cloudPathLastRecoveryMs = nowMs;
+			return false;
 		}
 
-		logEventf("[Network] Cloud path recovery: TCP failures to API with STA up — running WiFi reconnect\n");
-		network_reconnectWiFi();
+		logLocalWarnf("[Network] Rebuilding station after TCP failures=%lu audio_stalls=%u",
+					  static_cast<unsigned long>(failureCount), static_cast<unsigned>(g_cloudPathAudioStalls));
 		g_cloudPathLastRecoveryMs = nowMs;
 		g_cloudPathConsecutiveFailures = 0;
+		g_cloudPathAudioStalls = 0;
+		network_reconnectWiFi();
+		return true;
 	}
 
 	void cloudPathUpdateFullRebootDue(unsigned long nowMs)
 	{
 		if (!WiFi.isConnected() || WiFi.status() != WL_CONNECTED || g_cloudPathFullRebootDue)
+		{
+			return;
+		}
+		if (g_cloudPathLastRecoveryMs != 0 && nowMs - g_cloudPathLastRecoveryMs < CLOUD_PATH_FULL_REBOOT_EVAL_INTERVAL_MS)
 		{
 			return;
 		}
@@ -869,14 +1010,7 @@ void network_begin()
 	}
 	network_reinitializeWiFi();
 
-	// Initialize event queue and task if not already initialized
-	if (eventQueue == nullptr)
-	{
-		eventQueue = xQueueCreate(kEventQueueSize, sizeof(EventQueueEntry));
-		if (eventQueue == nullptr)
-		{
-		}
-	}
+	ensureEventQueue();
 
 	// Apply WiFi TX power setting
 	uint8_t esp32TxPower = mapWifiTxPowerLevel(appSettings.wifiTxPower);
@@ -908,7 +1042,7 @@ void network_loop()
 		g_cloudPathConsecutiveFailures = 0;
 		g_cloudPathFullRebootDue = false;
 		const char *ipStr = deferredWiFiEvent.ipAddress;
-		startMdnsResponder();
+		maintainMdnsResponder();
 		logEventf("[WiFi] 📶 WiFi connected, IP: %s, Gateway: %s, Subnet: %s, DNS1: %s\n",
 				  ipStr,
 				  WiFi.gatewayIP().toString().c_str(),
@@ -956,7 +1090,7 @@ void network_loop()
 	if (deferredWiFiEvent.lostIp)
 	{
 		deferredWiFiEvent.lostIp = false;
-		MDNS.end();
+		mdns_free();
 		mdnsResponderRunning = false;
 		lastMdnsStartAttemptMs = 0;
 		logEventf("[WiFi] ✗ Lost IP address\n");
@@ -966,7 +1100,7 @@ void network_loop()
 	if (deferredWiFiEvent.disconnected)
 	{
 		deferredWiFiEvent.disconnected = false;
-		MDNS.end();
+		mdns_free();
 		mdnsResponderRunning = false;
 		lastMdnsStartAttemptMs = 0;
 		int reasonCode = deferredWiFiEvent.disconnectReason;
@@ -1195,31 +1329,32 @@ void network_loop()
 			sendEvent("ping", heartbeatJson);
 			lastHeartbeatMs = now;
 		}
-
-		// Cloud path: optional idle TCP probe; recover WiFi when API TCP fails but STA stays up.
-		// Skip while MQTT play_cloud / play_transmit (or live-audio upload pause) holds the network idle on purpose.
-		if (!cloudPathMonitoringPaused())
-		{
-			const unsigned long nowCp = millis();
-			bool staleNoSuccess = false;
-			if (g_cloudPathLastSuccessMs == 0)
-			{
-				staleNoSuccess = (g_cloudPathBootMs > 0 && (nowCp - g_cloudPathBootMs) >= CLOUD_PATH_IDLE_NO_SUCCESS_MS);
-			}
-			else
-			{
-				staleNoSuccess = (nowCp - g_cloudPathLastSuccessMs) >= CLOUD_PATH_IDLE_NO_SUCCESS_MS;
-			}
-			if (staleNoSuccess &&
-				(g_cloudPathLastIdleProbeMs == 0 || (nowCp - g_cloudPathLastIdleProbeMs) >= CLOUD_PATH_PROBE_INTERVAL_MS))
-			{
-				cloudPathTryIdleProbe();
-				g_cloudPathLastIdleProbeMs = nowCp;
-			}
-			cloudPathMaybeRecover(nowCp);
-			cloudPathUpdateFullRebootDue(nowCp);
-		}
 	}
+}
+
+// Run recovery on the same task as audio and event sends so it cannot tear down
+// the station while that task still owns a socket.
+void network_serviceCloudPath()
+{
+	if (!WiFi.isConnected() || boondock_server_isAPModeActive() || cloudPathMonitoringPaused())
+	{
+		return;
+	}
+
+	const unsigned long now = millis();
+	if (cloudPathMaybeRecover(now))
+	{
+		return;
+	}
+	const unsigned long lastSuccess = g_cloudPathLastSuccessMs;
+	const unsigned long lastActivity = lastSuccess != 0 ? lastSuccess : g_cloudPathBootMs.load();
+	if (lastActivity != 0 && now - lastActivity >= CLOUD_PATH_IDLE_NO_SUCCESS_MS &&
+		(g_cloudPathLastIdleProbeMs == 0 || now - g_cloudPathLastIdleProbeMs >= CLOUD_PATH_PROBE_INTERVAL_MS))
+	{
+		cloudPathTryIdleProbe();
+		g_cloudPathLastIdleProbeMs = now;
+	}
+	cloudPathUpdateFullRebootDue(millis());
 }
 
 bool isWiFiConnected()
@@ -1247,7 +1382,99 @@ const char *network_getLastUploadFailureReason()
 	return g_lastUploadFailureReason;
 }
 
-// Send the upload buffer over TCP, handling partial writes and transient write failures.
+bool network_canUploadAudio()
+{
+	size_t indices[kApiEndpointCount];
+	size_t count = 0;
+	getHealthyEndpointIndices(indices, kApiEndpointCount, count, false);
+	for (size_t i = 0; i < count; ++i)
+	{
+		const size_t idx = indices[i];
+		if (!apiEndpointStates[idx].dead && !network_isCircuitBreakerOpen(idx))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+struct SocketWriteDeadline
+{
+	bool budgetExpired = false;
+	bool progressTimedOut = false;
+};
+
+// Bound time inside each send as well as the total request. Arduino's write()
+// has its own retry loop, so another retry around it cannot honor these limits.
+static bool writeAudioUploadBuffer(int fd, const void *data, size_t length,
+								   unsigned long startMs, unsigned long budgetMs, SocketWriteDeadline &deadline)
+{
+	const auto *bytes = static_cast<const uint8_t *>(data);
+	unsigned long lastProgressMs = millis();
+	size_t offset = 0;
+	int sendError = 0;
+	while (offset < length)
+	{
+		esp_task_wdt_reset();
+		const unsigned long now = millis();
+		const bool budgetExpired = now - startMs >= budgetMs;
+		const bool progressTimedOut = now - lastProgressMs >= UPLOAD_WRITE_STALL_TIMEOUT_MS;
+		if (budgetExpired || progressTimedOut)
+		{
+			deadline.budgetExpired = budgetExpired;
+			deadline.progressTimedOut = progressTimedOut;
+			int socketError = 0;
+			socklen_t errorLength = sizeof(socketError);
+			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLength) < 0)
+			{
+				socketError = -1;
+			}
+			logLocalWarnf("[Network] TCP send deadline reason=%s slice_bytes=%zu/%zu stall_ms=%lu elapsed_ms=%lu "
+					 "budget_ms=%lu last_send_errno=%d socket_error=%d",
+					 progressTimedOut ? "no_progress" : "send_budget",
+					 offset, length, now - lastProgressMs, now - startMs, budgetMs, sendError, socketError);
+			return false;
+		}
+
+		const ssize_t written = lwip_send(fd, bytes + offset, length - offset, MSG_DONTWAIT);
+		if (written > 0)
+		{
+			offset += static_cast<size_t>(written);
+			lastProgressMs = millis();
+			sendError = 0;
+			continue;
+		}
+
+		sendError = written == 0 ? EPIPE : errno;
+		if (sendError != EAGAIN && sendError != EWOULDBLOCK && sendError != ENOBUFS &&
+			sendError != ENOMEM && sendError != EINTR)
+		{
+			logLocalWarnf("[Network] TCP send failed errno=%d slice_bytes=%zu/%zu", sendError, offset, length);
+			return false;
+		}
+		const unsigned long retryStartMs = millis();
+		if (sendError == EAGAIN || sendError == EWOULDBLOCK)
+		{
+			// Wake on send readiness. Recheck after a short interval so an ACK
+			// that frees less than lwIP's select low-water mark can still help.
+			fd_set writable;
+			FD_ZERO(&writable);
+			FD_SET(fd, &writable);
+			timeval wait = {0, 5000};
+			if (select(fd + 1, nullptr, &writable, nullptr, &wait) < 0 || millis() == retryStartMs)
+			{
+				delay(1);
+			}
+		}
+		else
+		{
+			delay(20);
+		}
+	}
+	return true;
+}
+
+// Send the log upload buffer over TCP, handling partial writes and transient write failures.
 static bool writeUploadBuffer(WiFiClient *client, const uint8_t *data, size_t len)
 {
 	if (client == nullptr || data == nullptr || len == 0)
@@ -1329,6 +1556,11 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 	if (!hasApiAuthToken())
 	{
 		setUploadFailureReason("waiting_for_api_token");
+		return false;
+	}
+	if (request.isPsramMode && request.psramData == nullptr)
+	{
+		setUploadFailureReason("no_psram_data");
 		return false;
 	}
 
@@ -1656,8 +1888,9 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 	size_t order[kApiEndpointCount];
 	size_t orderCount = 0;
-	getHealthyEndpointIndicesRandomOrder(order, kApiEndpointCount, orderCount);
+	getHealthyEndpointIndices(order, kApiEndpointCount, orderCount);
 
+	bool endpointAvailable = false;
 	String lastAttemptError;
 	for (size_t i = 0; i < orderCount; ++i)
 	{
@@ -1693,6 +1926,11 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			continue;
 		}
 
+		if (!endpointAvailable)
+		{
+			++totalUploadAttempts;
+			endpointAvailable = true;
+		}
 		const unsigned long attemptStartMs = millis();
 
 		sd_bus::SdFile audioFile;
@@ -1722,23 +1960,22 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 		bool attemptSuccess = true;
 		String attemptError;
-		unsigned long responseTimeMs;
+		SocketWriteDeadline writeDeadline;
+		size_t audioBytesWritten = 0;
 
 		// Feed watchdog before connection attempt
 		esp_task_wdt_reset();
 
-		// Log API endpoint attempt with endpoint URL and file info
-		String endpointUrl = String("http://") + String(endpoint.host) + ":" + String(endpointPort) + String(DEFAULT_AUDIO_UPLOAD_PATH);
 		logDebugf("[Upload] File: %s, Size: %lu bytes, Duration: %lu ms\n",
 				  sourcePath.c_str(), static_cast<unsigned long>(fileSize), static_cast<unsigned long>(request.durationMs));
 
 		// Use single attempt with 3 second timeout to allow server time to accept connection
 		// Multiple endpoints will be tried, so we don't need retries per endpoint
-		if (!connectWiFiClientWithRetry(*clientPtr, endpoint.host, endpointPort, 1, 3000))
+		const bool connected = connectWiFiClientWithRetry(*clientPtr, endpoint.host, endpointPort, "audio_upload", 1, 3000);
+		if (!connected)
 		{
 			attemptSuccess = false;
 			attemptError = "upload_server_unreachable";
-			// Error already logged in helper function
 		}
 		else
 		{
@@ -1757,115 +1994,110 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			// Stable across retries; the edge/API must deduplicate this key.
 			headers += "Idempotency-Key: " + deviceId + ":" + uploadFileName + ":" + String(fileSize) + "\r\n";
 
-			clientPtr->print(requestLine + "\r\n");
-			clientPtr->print(headers);
-			clientPtr->print("\r\n");
-
-			clientPtr->print(macPart);
-			clientPtr->print(filenamePart);
-			clientPtr->print(timestampPart);
-			if (sendTags)
-			{
-				clientPtr->print(tagsPart);
-			}
-			clientPtr->print(fileHeader);
-
-			// Upload audio data
 			const unsigned long bodySendStartMs = millis();
-			bool bodySendOk = true;
-			const char *bodyFailReason = nullptr;
-
-			auto failBodySend = [&](const char *reason) {
-				bodySendOk = false;
-				bodyFailReason = reason;
-				attemptSuccess = false;
-				attemptError = reason;
+			const unsigned long elapsedMs = bodySendStartMs - uploadStartMs;
+			const unsigned long remainingMs = elapsedMs < kMaxTotalUploadTimeMs
+				? kMaxTotalUploadTimeMs - elapsedMs : 0;
+			const unsigned long sendBudgetMs = std::min(bodyTimeoutMs, remainingMs);
+			const int uploadFd = clientPtr->fd();
+			auto writePart = [&](const String &part) {
+				return writeAudioUploadBuffer(uploadFd, part.c_str(), part.length(), bodySendStartMs, sendBudgetMs, writeDeadline);
 			};
 
-			if (request.isPsramMode && request.psramData != nullptr)
+			const char *bodyFailReason = nullptr;
+			if (!writePart(requestLine) ||
+				!writeAudioUploadBuffer(uploadFd, "\r\n", 2, bodySendStartMs, sendBudgetMs, writeDeadline) ||
+				!writePart(headers) ||
+				!writeAudioUploadBuffer(uploadFd, "\r\n", 2, bodySendStartMs, sendBudgetMs, writeDeadline) ||
+				!writePart(macPart) || !writePart(filenamePart) || !writePart(timestampPart) ||
+				(sendTags && !writePart(tagsPart)) || !writePart(fileHeader))
 			{
-				// PSRAM mode: upload from memory buffer
-				size_t remaining = fileSize;
-				const uint8_t *dataPtr = request.psramData;
-				while (remaining > 0 && bodySendOk)
-				{
-					esp_task_wdt_reset();
-
-					size_t chunkSize = (remaining > sizeof(uploadBuffer)) ? sizeof(uploadBuffer) : remaining;
-					std::memcpy(uploadBuffer, dataPtr, chunkSize);
-					if (!writeUploadBuffer(clientPtr, uploadBuffer, chunkSize))
-					{
-						failBodySend("tcp_write_failed");
-						break;
-					}
-					dataPtr += chunkSize;
-					remaining -= chunkSize;
-
-					unsigned long now = millis();
-					if ((now - bodySendStartMs) > UPLOAD_BODY_TIMEOUT_MS ||
-						(now - uploadStartMs) >= kMaxTotalUploadTimeMs)
-					{
-						logWarnf("[Upload] Upload timeout after %lu seconds, aborting\n",
-								 static_cast<unsigned long>(UPLOAD_BODY_TIMEOUT_MS / 1000));
-						failBodySend("upload_timeout");
-						break;
-					}
-				}
-			}
-			else
-			{
-				// SD card mode: upload from file
-				size_t bytesRead = 0;
-				while (bodySendOk && (bytesRead = audioFile.read(uploadBuffer, sizeof(uploadBuffer))) > 0)
-				{
-					esp_task_wdt_reset();
-
-					if (!writeUploadBuffer(clientPtr, uploadBuffer, bytesRead))
-					{
-						failBodySend("tcp_write_failed");
-						break;
-					}
-
-					unsigned long now = millis();
-					if ((now - bodySendStartMs) > UPLOAD_BODY_TIMEOUT_MS ||
-						(now - uploadStartMs) >= kMaxTotalUploadTimeMs)
-					{
-						logWarnf("[Upload] Upload timeout after %lu seconds, aborting\n",
-								 static_cast<unsigned long>(UPLOAD_BODY_TIMEOUT_MS / 1000));
-						failBodySend("upload_timeout");
-						break;
-					}
-				}
-				if (bodySendOk && bytesRead == 0 && audioFile.available() > 0)
-				{
-					extern void storage_recordReadError();
-					storage_recordReadError();
-					failBodySend("sd_read_failed");
-				}
-				if (audioFile)
-				{
-					audioFile.close();
-				}
+				bodyFailReason = "tcp_header_write_failed";
 			}
 
-			if (!bodySendOk)
+			// Bound the burst handed to lwIP so Wi-Fi can service ACKs and other
+			// traffic between groups of SD reads and socket writes.
+			constexpr size_t kAudioBurstBytes = 2 * sizeof(uploadBuffer);
+			constexpr unsigned long kAudioBurstIntervalMs = 20;
+			size_t burstBytes = 0;
+			unsigned long burstStartMs = millis();
+			while (bodyFailReason == nullptr && audioBytesWritten < fileSize)
 			{
-				logWarnf("[Upload] Dropping stalled socket (%s), not sending closer\n",
-						 bodyFailReason ? bodyFailReason : "body_failed");
-				dropUploadClient(clientPtr);
-			}
-			else
-			{
-				clientPtr->print(closing);
 				esp_task_wdt_reset();
+				if (burstBytes == kAudioBurstBytes)
+				{
+					const unsigned long elapsed = millis() - burstStartMs;
+					if (elapsed < kAudioBurstIntervalMs)
+					{
+						delay(kAudioBurstIntervalMs - elapsed);
+					}
+					burstStartMs = millis();
+					burstBytes = 0;
+				}
+				const size_t chunkSize = std::min({fileSize - audioBytesWritten,
+												  sizeof(uploadBuffer), kAudioBurstBytes - burstBytes});
+				size_t bytesRead = chunkSize;
+				if (request.isPsramMode)
+				{
+					std::memcpy(uploadBuffer, request.psramData + audioBytesWritten, chunkSize);
+				}
+				else
+				{
+					bytesRead = audioFile.read(uploadBuffer, chunkSize);
+					if (bytesRead == 0)
+					{
+						storage_recordReadError();
+						bodyFailReason = "sd_read_failed";
+						break;
+					}
+				}
 
+				if (!writeAudioUploadBuffer(uploadFd, uploadBuffer, bytesRead, bodySendStartMs, sendBudgetMs, writeDeadline))
+				{
+					bodyFailReason = "tcp_write_failed";
+					break;
+				}
+				audioBytesWritten += bytesRead;
+				burstBytes += bytesRead;
+			}
+
+			if (bodyFailReason == nullptr && !writePart(closing))
+			{
+				bodyFailReason = "tcp_trailer_write_failed";
+			}
+
+			if (bodyFailReason != nullptr)
+			{
+				attemptSuccess = false;
+				const bool sendBudgetOnly = writeDeadline.budgetExpired && !writeDeadline.progressTimedOut;
+				const char *failure = sendBudgetOnly ? "upload_send_budget_exhausted" : bodyFailReason;
+				attemptError = failure;
+				if (strcmp(bodyFailReason, "sd_read_failed") != 0)
+				{
+					if (writeDeadline.progressTimedOut && g_cloudPathAudioStalls < kAudioStallsBeforeRecovery)
+					{
+						++g_cloudPathAudioStalls;
+					}
+					if (!sendBudgetOnly)
+					{
+						network_recordCloudPathConnectResult(false);
+					}
+				}
+				logLocalWarnf("[Upload] Closing incomplete upload (%s) endpoint=%s:%u "
+						 "full_chunks_bytes=%zu total_audio_bytes=%zu body_elapsed_ms=%lu wifi_status=%d",
+						 failure, maskHostnameForLogging(endpoint.host), endpointPort,
+						 audioBytesWritten, fileSize, millis() - bodySendStartMs, static_cast<int>(WiFi.status()));
+			}
+			else
+			{
 				unsigned long responseStartMs = millis();
 				String response;
 				uint32_t responseLoopCount = 0;
 				unsigned long lastWatchdogFeedMs = millis();
 				constexpr unsigned long kMaxResponseWaitMs = UPLOAD_RESPONSE_WAIT_MS;
 
-				while ((millis() - responseStartMs) < kMaxResponseWaitMs)
+				while ((millis() - responseStartMs) < kMaxResponseWaitMs &&
+					   (millis() - uploadStartMs) < kMaxTotalUploadTimeMs)
 				{
 					unsigned long now = millis();
 					if (++responseLoopCount >= 10 || (now - lastWatchdogFeedMs) >= 500)
@@ -1878,36 +2110,49 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 					uint32_t readLoopCount = 0;
 					while (clientPtr->available())
 					{
-						char c = static_cast<char>(clientPtr->read());
-						response += c;
+						if (response.length() >= 10000)
+						{
+							attemptError = "response_too_large";
+							break;
+						}
+						const int next = clientPtr->read();
+						if (next < 0)
+						{
+							break;
+						}
+						if (!response.concat(static_cast<char>(next)))
+						{
+							attemptError = "response_no_memory";
+							break;
+						}
 
 						if (++readLoopCount >= 1000)
 						{
 							esp_task_wdt_reset();
 							readLoopCount = 0;
 						}
-
-						if (response.length() > 10000)
-						{
-							logWarnf("[Upload] Response too large, truncating\n");
-							break;
-						}
 					}
 
-					if (!clientPtr->connected() && clientPtr->available() == 0)
+					if (!attemptError.isEmpty() || (!clientPtr->connected() && clientPtr->available() == 0))
 					{
 						break;
 					}
 
 					delay(10);
 				}
-				responseTimeMs = millis() - attemptStartMs;
-				if (response.isEmpty())
+				if (!attemptError.isEmpty())
+				{
+					attemptSuccess = false;
+					logWarnf("[Upload] Response rejected endpoint=%s:%u reason=%s response_bytes=%u free_heap_bytes=%lu",
+							 maskHostnameForLogging(endpoint.host), endpointPort, attemptError.c_str(),
+							 response.length(), static_cast<unsigned long>(ESP.getFreeHeap()));
+				}
+				else if (response.isEmpty())
 				{
 					attemptSuccess = false;
 					attemptError = "empty_response";
 					logWarnf("[Upload] Empty response from %s:%u - file: %s (response %lums)\n", endpoint.host, endpointPort, 
-						sourcePath.c_str(), static_cast<unsigned long>(responseTimeMs));
+						sourcePath.c_str(), millis() - attemptStartMs);
 				}
 				else
 				{
@@ -1946,6 +2191,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			}
 		}
 
+		const unsigned long responseTimeMs = millis() - attemptStartMs;
 		dropUploadClient(clientPtr);
 		if (!request.isPsramMode)
 		{
@@ -1957,6 +2203,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 		if (attemptSuccess)
 		{
+			g_cloudPathAudioStalls = 0;
 			endpoint.failureCount = 0;
 			// Reset dead flag on successful upload - connectivity restored
 			if (endpoint.dead)
@@ -1985,11 +2232,6 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				endpoint.dead = false;
 				endpoint.markedDeadAtMs = 0;
 			}
-			// Reset circuit breaker on success
-			if (g_endpointHealthMetrics[idx].circuitBreakerOpen)
-			{
-				network_resetCircuitBreaker(idx);
-			}
 			// overallResult = true;
 
 			// Build index record with upload metadata
@@ -2014,7 +2256,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			recorder_incrementUploadedCount();
 			*/
 
-			if (!uploadQueue_markUploadedWithRecord(request.path, indexRecord))
+			if (!request.isPsramMode && !uploadQueue_markUploadedWithRecord(request.path, indexRecord))
 			{
 				logWarnf("[Upload] Server OK but pending move failed (retry): %s\n", request.path);
 				lastAttemptError = "pending_move_failed";
@@ -2092,9 +2334,6 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 		// Update health score and check circuit breaker
 		network_updateEndpointHealthScore(idx);
-		if (g_endpointHealthMetrics[idx].circuitBreakerOpen)
-		{
-		}
 
 		bool markedDead = false;
 		if (endpoint.failureCount >= kApiFailureThreshold)
@@ -2123,6 +2362,12 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 	if (uploadMutex != nullptr)
 	{
 		xSemaphoreGive(uploadMutex);
+	}
+
+	if (!endpointAvailable)
+	{
+		setUploadFailureReason("no_eligible_endpoint");
+		return false;
 	}
 
 	if (!overallResult)
@@ -2282,7 +2527,7 @@ bool uploadLogFile(const String &logFilePath)
 
 	size_t logOrder[kApiEndpointCount];
 	size_t logOrderCount = 0;
-	getHealthyEndpointIndicesRandomOrder(logOrder, kApiEndpointCount, logOrderCount);
+	getHealthyEndpointIndices(logOrder, kApiEndpointCount, logOrderCount);
 
 	for (size_t li = 0; li < logOrderCount; ++li)
 	{
@@ -2315,7 +2560,7 @@ bool uploadLogFile(const String &logFilePath)
 		String attemptError;
 		const unsigned long attemptStartMs = millis();
 
-		if (!connectWiFiClientWithRetry(*clientPtr, endpoint.host, endpointPort, 1, 3000))
+		if (!connectWiFiClientWithRetry(*clientPtr, endpoint.host, endpointPort, "log_upload", 1, 3000))
 		{
 			attemptSuccess = false;
 			attemptError = "upload_server_unreachable";
@@ -2485,6 +2730,16 @@ bool uploadLogFile(const String &logFilePath)
 // POST /api/v1/settings with fields:
 //   mac_address = <deviceId>
 //   settings    = <JSON string>
+bool network_tryBeginSettingsSync()
+{
+	return uploadMutex != nullptr && xSemaphoreTake(uploadMutex, 0) == pdTRUE;
+}
+
+void network_endSettingsSync()
+{
+	xSemaphoreGive(uploadMutex);
+}
+
 bool network_pushSettingsToServer(const String &settingsJson)
 {
 	if (!WiFi.isConnected())
@@ -2549,7 +2804,7 @@ bool network_pushSettingsToServer(const String &settingsJson)
 			continue;
 		}
 
-		if (!connectWiFiClientWithRetry(client, endpoint.host, endpointPort, 1, 2000))
+		if (!connectWiFiClientWithRetry(client, endpoint.host, endpointPort, "settings_push", 1, 2000))
 		{
 			logDebugf("[Settings] Failed to connect to endpoint %zu for settings push", idx);
 			delayAfterEndpointFailure(idx);
@@ -2724,7 +2979,7 @@ bool network_pullSettingsFromServer(String &outSettingsJson)
 			continue;
 		}
 
-		if (!connectWiFiClientWithRetry(client, endpoint.host, endpointPort, 1, 2000))
+		if (!connectWiFiClientWithRetry(client, endpoint.host, endpointPort, "settings_pull", 1, 2000))
 		{
 			logDebugf("[Settings] Failed to connect to endpoint %zu for settings pull", idx);
 			delayAfterEndpointFailure(idx);
@@ -3152,104 +3407,21 @@ void network_reconnectWiFi()
 // Queue event for async sending
 void sendEvent(const String &type, const String &message, JsonObject *settings)
 {
-
-	/*
-	// Initialize queue if needed
-	if (eventQueue == nullptr)
+	const QueueHandle_t queue = ensureEventQueue();
+	if (queue == nullptr)
 	{
-		eventQueue = xQueueCreate(kEventQueueSize, sizeof(EventQueueEntry));
-		if (eventQueue == nullptr)
-		{
-			return;
-		}
+		return;
 	}
 
-	// Create queue entry
-	// Create queue entry
-	static EventQueueEntry entry;
-	memset(&entry, 0, sizeof(entry));
-
-	strncpy(entry.eventType, type.c_str(), sizeof(entry.eventType) - 1);
-	entry.eventType[sizeof(entry.eventType) - 1] = '\0';
-
-	strncpy(entry.eventMessage, message.c_str(), sizeof(entry.eventMessage) - 1);
-	entry.eventMessage[sizeof(entry.eventMessage) - 1] = '\0';
-
-	if (settings != nullptr)
-	{
-		String settingsStr;
-		serializeJson(*settings, settingsStr);
-		strncpy(entry.settingsJson, settingsStr.c_str(), sizeof(entry.settingsJson) - 1);
-		entry.settingsJson[sizeof(entry.settingsJson) - 1] = '\0';
-		entry.hasSettings = true;
-	}
-	else
-	{
-		entry.hasSettings = false;
-		entry.settingsJson[0] = '\0';
-	}
-#if defined(ECHO)
-	entry.enqueuedAtMs = millis();
-	entry.eventCounter = ++g_eventCounterSeq;
-	// Queue full -> drop oldest (with counter/log)
-	if (uxQueueSpacesAvailable(eventQueue) == 0)
-	{
-		static EventQueueEntry dropped;
-		if (xQueueReceive(eventQueue, &dropped, 0) == pdTRUE)
-		{
-			g_eventDroppedQueueFull++;
-			logWarnf("[Event] dropped reason=queue_full dropped_counter=%lu dropped_type=%s total_queue_full_drops=%lu",
-					 static_cast<unsigned long>(dropped.eventCounter),
-					 dropped.eventType,
-					 g_eventDroppedQueueFull);
-		}
-	}
-	if (xQueueSend(eventQueue, &entry, 0) != pdTRUE)
-	{
-		g_eventDroppedQueueFull++;
-		logWarnf("[Event] dropped reason=queue_push_failed counter=%lu type=%s total_queue_full_drops=%lu",
-				 static_cast<unsigned long>(entry.eventCounter),
-				 entry.eventType,
-				 g_eventDroppedQueueFull);
-	}
-#else
-	// Check if queue is full
-	if (uxQueueSpacesAvailable(eventQueue) == 0)
-	{
-		// Queue full - drop oldest event
-		static  EventQueueEntry dummy;
-		xQueueReceive(eventQueue, &dummy, 0);
-	}
-
-	// Queue the event (non-blocking - if queue is full, it will be dropped)
-	if (xQueueSend(eventQueue, &entry, 0) != pdTRUE)
-	{
-		// Queue full - drop event silently
-	}
-
-#endif
-*/
-
-	// Initialize queue if needed
-	if (eventQueue == nullptr)
-	{
-		eventQueue = xQueueCreate(kEventQueueSize, sizeof(EventQueueEntry));
-		if (eventQueue == nullptr)
-		{
-			return;
-		}
-	}
-
-	// Check if queue is full
-	if (uxQueueSpacesAvailable(eventQueue) == 0)
-	{
-		// Queue full - drop oldest event
-		EventQueueEntry dummy;
-		xQueueReceive(eventQueue, &dummy, 0);
-	}
-
-	// Create queue entry
 	EventQueueEntry entry = {};
+	if (uxQueueSpacesAvailable(queue) == 0 && xQueueReceive(queue, &entry, 0) == pdTRUE)
+	{
+#if defined(ECHO)
+		g_eventDroppedQueueFull.fetch_add(1, std::memory_order_relaxed);
+#endif
+		entry = {};
+	}
+
 	strncpy(entry.eventType, type.c_str(), sizeof(entry.eventType) - 1);
 	entry.eventType[sizeof(entry.eventType) - 1] = '\0';
 
@@ -3270,12 +3442,12 @@ void sendEvent(const String &type, const String &message, JsonObject *settings)
 		entry.settingsJson[0] = '\0';
 	}
 
-	// Queue the event (non-blocking - if queue is full, it will be dropped)
-	if (xQueueSend(eventQueue, &entry, 0) != pdTRUE)
+	if (xQueueSend(queue, &entry, 0) != pdTRUE)
 	{
-		// Queue full - drop event silently
+#if defined(ECHO)
+		g_eventDroppedQueueFull.fetch_add(1, std::memory_order_relaxed);
+#endif
 	}
-	
 }
 
 static void queueSettingsFromEventResponse(JsonObjectConst response)
@@ -3298,6 +3470,14 @@ static void queueSettingsFromEventResponse(JsonObjectConst response)
 	serializeJson(settings, json);
 	if (json.length() == expectedLength)
 		settings_queueEventUpdate(json);
+}
+
+static bool eventConnectionReady()
+{
+	const unsigned long connectedAt = wifiConnectedAtMs;
+	return isWiFiConnected() &&
+		   (connectedAt == 0 || millis() - connectedAt >= kEventSendDelayAfterWiFiConnectMs) &&
+		   network_canUploadAudio();
 }
 
 static void runEventSendForEntry(EventQueueEntry &entry)
@@ -3346,7 +3526,7 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 	bool sent = false;
 	size_t eventOrder[kApiEndpointCount];
 	size_t eventOrderCount = 0;
-	getHealthyEndpointIndicesRandomOrder(eventOrder, kApiEndpointCount, eventOrderCount);
+	getHealthyEndpointIndices(eventOrder, kApiEndpointCount, eventOrderCount);
 	for (size_t ei = 0; ei < eventOrderCount; ++ei)
 	{
 		size_t idx = eventOrder[ei];
@@ -3376,7 +3556,7 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 		logDebugf("[Network] Sending event to API endpoint: event_type=%s\n", entry.eventType);
 		esp_task_wdt_reset();
 		delay(100);
-		if (!connectWiFiClientWithRetry(client, endpoint.host, endpointPort, 1, 2000))
+		if (!connectWiFiClientWithRetry(client, endpoint.host, endpointPort, "event", 1, 2000))
 		{
 			logDebugf("[Event] Failed to connect to endpoint %zu for event: %s",
 					  idx, entry.eventType);
@@ -3554,14 +3734,15 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 
 void network_drainEventsUntilMillis(unsigned long deadlineMs)
 {
-	if (eventQueue == nullptr)
+	const QueueHandle_t queue = eventQueue.load();
+	if (queue == nullptr)
 	{
 		return;
 	}
-	while (static_cast<long>(deadlineMs - millis()) > 0)
+	while (static_cast<long>(deadlineMs - millis()) > 0 && eventConnectionReady())
 	{
 		EventQueueEntry entry;
-		if (xQueueReceive(eventQueue, &entry, 0) != pdTRUE)
+		if (xQueueReceive(queue, &entry, 0) != pdTRUE)
 		{
 			return;
 		}
@@ -3569,36 +3750,12 @@ void network_drainEventsUntilMillis(unsigned long deadlineMs)
 		esp_task_wdt_reset();
 		vTaskDelay(pdMS_TO_TICKS(1));
 	}
-	EventQueueEntry dropped = {};
-	if (xQueueReceive(eventQueue, &dropped, 0) == pdTRUE)
-	{
-#if defined(ECHO)
-/* 
-		g_eventDroppedNoTime++;
-		logWarnf("[Event] dropped reason=no_time_budget counter=%lu type=%s total_no_time_drops=%lu",
-				 static_cast<unsigned long>(dropped.eventCounter),
-				 dropped.eventType,
-				 g_eventDroppedNoTime);
-*/
-#else
-		logDebugf("[Event] dropped reason=no_time_budget type=%s", dropped.eventType);
-#endif
-	}
 }
 
 #if defined(ECHO)
 void network_pumpEventsOnce()
 {
-	if (eventQueue == nullptr)
-	{
-		return;
-	}
-	EventQueueEntry entry;
-	if (xQueueReceive(eventQueue, &entry, 0) != pdTRUE)
-	{
-		return;
-	}
-	runEventSendForEntry(entry);
+	network_drainEventsUntilMillis(millis() + 1);
 }
 
 void network_echoGetEventDropStats(unsigned long *droppedTooOld, unsigned long *droppedNoTime,
@@ -3614,7 +3771,7 @@ void network_echoGetEventDropStats(unsigned long *droppedTooOld, unsigned long *
 	}
 	if (droppedQueueFull != nullptr)
 	{
-		*droppedQueueFull = g_eventDroppedQueueFull;
+		*droppedQueueFull = g_eventDroppedQueueFull.load(std::memory_order_relaxed);
 	}
 }
 
@@ -3643,11 +3800,6 @@ float network_getOverallUploadSuccessRate()
 		return -1.0f; // No attempts yet
 	}
 	return static_cast<float>(totalUploadCount) / static_cast<float>(totalUploadAttempts);
-}
-
-void network_incrementUploadAttempt()
-{
-	totalUploadAttempts++;
 }
 
 unsigned long network_getTotalEventCount()
@@ -3713,13 +3865,15 @@ void network_recordEndpointRequest(size_t endpointIndex, bool success, unsigned 
 	if (success)
 	{
 		metrics.successCount++;
+		metrics.consecutiveFailures = 0;
+		network_resetCircuitBreaker(endpointIndex);
 		metrics.lastSuccessMs = millis();
 
 		// Update response time statistics
 		metrics.totalResponseTimeMs += responseTimeMs;
 		if (metrics.totalRequests > 0)
 		{
-			metrics.averageResponseTimeMs = metrics.totalResponseTimeMs / metrics.totalRequests;
+			metrics.averageResponseTimeMs = metrics.totalResponseTimeMs / metrics.successCount;
 		}
 		if (responseTimeMs < metrics.minResponseTimeMs)
 		{
@@ -3733,6 +3887,10 @@ void network_recordEndpointRequest(size_t endpointIndex, bool success, unsigned 
 	else
 	{
 		metrics.failureCount++;
+		if (metrics.consecutiveFailures < kCircuitBreakerFailureThreshold)
+		{
+			++metrics.consecutiveFailures;
+		}
 		metrics.lastFailureMs = millis();
 		// Update network quality packet loss (not endpoint-specific)
 		g_networkQualityMetrics.packetLossCount++;
@@ -3797,28 +3955,15 @@ void network_updateEndpointHealthScore(size_t endpointIndex)
 	// Calculate composite health score
 	metrics.healthScore = successRate * 100.0f * responseTimeFactor * packetLossFactor;
 
-	// Check circuit breaker conditions
-	unsigned long now = millis();
-	if (metrics.healthScore < kMinHealthScoreForCircuitBreaker)
+	// The historical score includes failures from other endpoints. Open the
+	// breaker only after this endpoint has repeatedly failed.
+	if (!metrics.circuitBreakerOpen && metrics.consecutiveFailures >= kCircuitBreakerFailureThreshold)
 	{
-		if (!metrics.circuitBreakerOpen)
-		{
-			metrics.circuitBreakerOpen = true;
-			metrics.circuitBreakerOpenMs = now;
-			logWarnf("[Network] Circuit breaker opened for endpoint %s (health score: %.1f)\n",
-					 maskHostnameForLogging(metrics.host),
-					 metrics.healthScore);
-		}
-	}
-	else if (metrics.circuitBreakerOpen)
-	{
-		// Check if enough time has passed to reset circuit breaker
-		if ((now - metrics.circuitBreakerOpenMs) >= kCircuitBreakerResetTimeMs)
-		{
-			logDebugf("[Network] Circuit breaker closed for endpoint %s (health score: %.1f)",
-					  maskHostnameForLogging(metrics.host), metrics.healthScore);
-			network_resetCircuitBreaker(endpointIndex);
-		}
+		metrics.circuitBreakerOpen = true;
+		metrics.circuitBreakerOpenMs = millis();
+		logLocalWarnf("[Network] Circuit breaker opened for endpoint %s consecutive_failures=%lu health_score=%.1f",
+				 maskHostnameForLogging(metrics.host),
+				 static_cast<unsigned long>(metrics.consecutiveFailures), metrics.healthScore);
 	}
 }
 
