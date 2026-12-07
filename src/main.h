@@ -9,6 +9,12 @@
 constexpr size_t kMaxWifiCredentials = 3;
 // Keep SerialTask stack consistent across startup + health monitoring + restarts.
 constexpr uint32_t kSerialTaskStackSize = 8192;
+#if defined(ECHO)
+constexpr uint32_t kEchoLedTaskStackSize = 4096;
+constexpr uint32_t kEchoKeypadTaskStackSize = 4096;
+extern TaskHandle_t echoLedTaskHandle;
+extern TaskHandle_t echoKeypadTaskHandle;
+#endif
 
 // Constants for API endpoints from config.h
 constexpr const char* const kApiEndpoints[] = DEFAULT_AUDIO_UPLOAD_HOSTS_IP;
@@ -168,6 +174,7 @@ struct EndpointHealthMetrics {
     uint32_t totalRequests = 0;
     uint32_t successCount = 0;
     uint32_t failureCount = 0;
+    uint32_t consecutiveFailures = 0;
     unsigned long totalResponseTimeMs = 0;
     unsigned long averageResponseTimeMs = 0;
     unsigned long minResponseTimeMs = UINT32_MAX;

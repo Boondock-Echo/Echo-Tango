@@ -1,6 +1,9 @@
 #include "health_performance.h"
 #include "health.h"
 #include "main.h"
+#if defined(ECHO)
+#include "mqtt_task.h"
+#endif
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_freertos_hooks.h>
@@ -57,6 +60,14 @@ void printTask(Stream& out, const char* name, const TaskHealthMetrics& t) {
         name, (unsigned long)t.allocatedStackSize,
         (unsigned long)t.minFreeStack, t.stackUtilizationPercent);
 }
+
+#if defined(ECHO)
+void printTask(Stream& out, const char* name, TaskHandle_t handle, uint32_t stackSize) {
+    TaskHealthMetrics metrics;
+    updateTaskHealthMetrics(metrics, handle, name, stackSize);
+    printTask(out, name, metrics);
+}
+#endif
 }
 
 void health_performance_sample() {
@@ -109,9 +120,18 @@ void health_performance_print(Stream& out) {
     printTask(out, "SerialTask", m.serialTaskHealth);
     printTask(out, "MaintenanceTask", m.maintenanceTaskHealth);
     printTask(out, "WebServer", m.webServerTaskHealth);
+#if defined(ECHO)
+    printTask(out, "MqttTask", mqttTaskHandle, kMqttTaskStackSize);
+    printTask(out, "EchoLedTask", echoLedTaskHandle, kEchoLedTaskStackSize);
+    printTask(out, "EchoKeypadTask", echoKeypadTaskHandle, kEchoKeypadTaskStackSize);
+#endif
     out.printf("Heap: free=%lu B  minimum=%lu B  largest-block=%lu B\n",
                (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
-               (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+               (unsigned long)ESP.getMaxAllocHeap());
+    out.printf("DMA heap: free=%lu B  minimum=%lu B  largest-block=%lu B\n",
+               (unsigned long)heap_caps_get_free_size(MALLOC_CAP_DMA),
+               (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
+               (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     out.printf("PSRAM: free=%lu B  total=%lu B\n",
                (unsigned long)ESP.getFreePsram(), (unsigned long)ESP.getPsramSize());
 }

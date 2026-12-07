@@ -56,7 +56,7 @@ namespace {
     uint8_t *g_psramPoolBuffers[kPsramPoolSize] = {nullptr};
     bool g_psramPoolInUse[kPsramPoolSize] = {false};
     bool g_psramPoolInitialized = false;
-    static PsramQueueEntry *g_entryInUpload = nullptr; // skip this entry in dropOldestEntry
+    static std::atomic<PsramQueueEntry *> g_entryInUpload{nullptr}; // skip this entry in dropOldestEntry
 }
 
 // Mutexes for recorder/upload task synchronization (created in *_begin, never exposed)
@@ -228,6 +228,11 @@ PsramQueueEntry* psramQueue_getNextEntry() {
     g_entryInUpload = oldest;
     xSemaphoreGive(g_psramMutex);
     return oldest;
+}
+
+void psramQueue_finishAttempt(PsramQueueEntry *entry)
+{
+    g_entryInUpload.compare_exchange_strong(entry, nullptr);
 }
 
 void psramQueue_releaseEntry(PsramQueueEntry* entry) {

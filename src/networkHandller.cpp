@@ -58,6 +58,7 @@ bool handleUploadOne()
     static unsigned long nextFsFallbackScanAllowedMs = 0;
     static char fsFallbackRetryPath[kMaxUploadPathLength] = {0};
     static uint8_t fsFallbackRetryCount = 0;
+    static bool waitingForEndpoint = false;
 
     constexpr uint32_t kRetryDelayMs = 1000;
     constexpr uint8_t kUploadMaxRetries = 3;
@@ -95,12 +96,21 @@ bool handleUploadOne()
         return false;
     }
 
-    // A dead endpoint is a cooldown state, not a new upload failure. Do not
-    // dequeue/retry files or repeat old failure logs while recovery is pending.
-    if (network_areAllEndpointsDead())
+    // Cooldowns can cover every endpoint through both the dead flag and breakers.
+    // Let the event queue keep draining without touching the recordings.
+    if (!network_canUploadAudio())
     {
-        logDebugf("[UploadTask] skip reason=waiting_for_endpoint_recovery");
+        if (!waitingForEndpoint)
+        {
+            logLocalWarnf("[UploadTask] Audio uploads deferred: no eligible endpoint");
+            waitingForEndpoint = true;
+        }
         return false;
+    }
+    if (waitingForEndpoint)
+    {
+        logInfof("[UploadTask] Audio endpoint available; resuming queue");
+        waitingForEndpoint = false;
     }
 
     // =========================================================
@@ -111,14 +121,6 @@ bool handleUploadOne()
 
     if (shouldDrainPsramQueue)
     {
-        size_t pendingCount = psramQueue_getPendingCount();
-
-        if (pendingCount >= 8)
-        {
-            logWarnf("[UploadTask] High backlog in PSRAM queue (%u), reconnecting WiFi", pendingCount);
-            network_reconnectWiFi();
-        }
-
         PsramQueueEntry *entry = psramQueue_getNextEntry();
         if (entry == nullptr)
         {
@@ -148,13 +150,18 @@ bool handleUploadOne()
         logDebugf("[UploadTask] Processing PSRAM entry: %s (size=%u)", request.path, request.fileSize);
 
         network_updateRssi();
-        network_incrementUploadAttempt();
 
         esp_task_wdt_reset();
-
-        bool uploadSuccess = uploadAudioFile(request, false);
-
+        const bool uploadSuccess = uploadAudioFile(request, false);
         esp_task_wdt_reset();
+
+        if (!uploadSuccess && (strcmp(network_getLastUploadFailureReason(), "no_eligible_endpoint") == 0 ||
+                              strcmp(network_getLastUploadFailureReason(), "mutex_timeout") == 0))
+        {
+            psramQueue_finishAttempt(entry);
+            s_uploadBusy = false;
+            return false;
+        }
 
         if (uploadSuccess)
         {
@@ -211,6 +218,7 @@ bool handleUploadOne()
                         }
                     }
                 }
+                psramQueue_finishAttempt(entry);
             }
 
             vTaskDelay(pdMS_TO_TICKS(kRetryDelayMs));
@@ -345,13 +353,17 @@ bool handleUploadOne()
     request.isPsramMode = false;
 
     network_updateRssi();
-    network_incrementUploadAttempt();
 
     esp_task_wdt_reset();
-
-    bool uploadSuccess = uploadAudioFile(request, false);
-
+    const bool uploadSuccess = uploadAudioFile(request, false);
     esp_task_wdt_reset();
+
+    if (!uploadSuccess && (strcmp(network_getLastUploadFailureReason(), "no_eligible_endpoint") == 0 ||
+                          strcmp(network_getLastUploadFailureReason(), "mutex_timeout") == 0))
+    {
+        s_uploadBusy = false;
+        return false;
+    }
 
     if (uploadSuccess)
     {
@@ -413,12 +425,12 @@ void networkTask(void *pvParameters)
     while (!g_networkTaskShutdownRequested)
     {
         esp_task_wdt_reset();
+        network_serviceCloudPath();
         const bool uploadDidWork = handleUploadOne();
-        if (!uploadDidWork)
+        if (!uploadDidWork && !g_networkTaskShutdownRequested)
         {
             network_drainEventsUntilMillis(millis() + 120);
         }
-        // While uploading, defer event TCP so POST body is the only active cloud socket.
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     networkTaskHandle = nullptr;
@@ -439,7 +451,7 @@ void networkHandler_init()
     BaseType_t result = xTaskCreatePinnedToCore(
         networkTask,
         "NetworkTask",
-        16384,
+        kNetworkTaskStackSize,
         nullptr,
         2,
         &networkTaskHandle,

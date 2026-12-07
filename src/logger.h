@@ -34,6 +34,8 @@ void logFatalf(const char *format, ...);
 void logErrorf(const char *format, ...);
   
 void logWarnf(const char *format, ...);
+// Log a transport diagnostic to the local sinks without enqueuing a cloud event.
+void logLocalWarnf(const char *format, ...);
  
 void logInfof(const char *format, ...);
  

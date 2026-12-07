@@ -25,6 +25,7 @@ struct UploadRequest
 
 void network_begin();
 void network_loop();
+void network_serviceCloudPath(); // Run automatic recovery between NetworkTask transfers.
 
 bool isWiFiConnected();
 bool network_hasAnyWiFiCredentials(); // Returns true if at least one WiFi SSID is configured
@@ -32,12 +33,15 @@ bool network_hasAnyWiFiCredentials(); // Returns true if at least one WiFi SSID 
 void connectToWiFi();
 void network_reconnectWiFi(); // Reconnect WiFi (same as RECONNECT CLI command)
 bool uploadAudioFile(const UploadRequest &request, bool sendTags = false);
+bool network_canUploadAudio(); // True when the configured upload selection has an endpoint outside cooldown.
 /// Empty string if last uploadAudioFile succeeded; otherwise short reason (wifi, open_failed, last server error key, etc.).
 const char* network_getLastUploadFailureReason();
 bool uploadLogFile(const String &logFilePath);
 void sendEvent(const String &type, const String &message, JsonObject *settings = nullptr);
 
 // Settings synchronization helpers
+bool network_tryBeginSettingsSync();
+void network_endSettingsSync();
 // Push full settings JSON to API server via /api/v1/settings (multipart/form-data)
 bool network_pushSettingsToServer(const String &settingsJson);
 // Pull settings JSON from API server via /api/v1/settings/{mac_address}
@@ -67,7 +71,6 @@ unsigned long network_getTotalUploadAttempts(); // Returns total number of uploa
 float network_getOverallUploadSuccessRate(); // Returns overall upload success rate (0.0-1.0, or -1.0 if no attempts)
 unsigned long network_getTotalEventCount(); // Returns total number of events sent
 time_t network_getLastEventEpoch(); // Returns epoch time of the last event sent (0 if none)
-void network_incrementUploadAttempt(); // Increment upload attempt counter (call before upload attempt)
 
 // Network quality and endpoint health functions
 void network_updateRssi(); // Update RSSI metrics

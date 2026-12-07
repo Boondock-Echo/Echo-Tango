@@ -14,7 +14,9 @@
 #include <ctime>
 #include <AsyncTCP.h>
 #include <AsyncMqttClient.h>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
+#include <memory>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -22,6 +24,7 @@ char device_id[13] = {0};
 
 volatile bool g_commandInProgress = false;
 AsyncMqttClient mqttClient;
+TaskHandle_t mqttTaskHandle = nullptr;
 
 namespace
 {
@@ -300,14 +303,17 @@ void mqtt_task_begin()
     const BaseType_t result = xTaskCreatePinnedToCore(
         mqttTask,
         "MqttTask",
-        8192,
+        kMqttTaskStackSize,
         nullptr,
         1,
-        nullptr,
+        &mqttTaskHandle,
         0);
 
     if (result != pdPASS)
+    {
+        mqttTaskHandle = nullptr;
         logErrorf("[Startup] Failed to create MqttTask");
+    }
 }
 
 void mqtt_clearCommandInProgress()
@@ -499,9 +505,6 @@ String downloadFile(const String &fileName, const String &macAddress)
     if (!storage_ensureDirectoryPath(outPath.substring(0, lastSlash).c_str()))
         return "";
 
-    constexpr size_t kBufSize = 8192;
-    static uint8_t buffer[kBufSize];
-
     WiFi.setSleep(false);
 
     HTTPClient http;
@@ -526,6 +529,24 @@ String downloadFile(const String &fileName, const String &macAddress)
     {
         http.end();
         return "";
+    }
+
+    constexpr size_t kPsramBufferBytes = 8192;
+    constexpr size_t kInternalBufferBytes = 512;
+    size_t bufferBytes = kPsramBufferBytes;
+    std::unique_ptr<uint8_t, decltype(&heap_caps_free)> buffer(
+        static_cast<uint8_t *>(heap_caps_malloc(bufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+        heap_caps_free);
+    if (!buffer)
+    {
+        bufferBytes = kInternalBufferBytes;
+        buffer.reset(static_cast<uint8_t *>(heap_caps_malloc(bufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+        if (!buffer)
+        {
+            http.end();
+            logLocalWarnf("[Playback] Could not allocate download buffer");
+            return "";
+        }
     }
 
     sd_bus::SdFile file = sd_bus::open(outPath, FILE_WRITE);
@@ -559,19 +580,19 @@ String downloadFile(const String &fileName, const String &macAddress)
         }
 
         size_t toRead = avail;
-        if (toRead > kBufSize)
-            toRead = kBufSize;
+        if (toRead > bufferBytes)
+            toRead = bufferBytes;
         if (remaining > 0 && toRead > static_cast<size_t>(remaining))
             toRead = static_cast<size_t>(remaining);
 
-        const int c = stream->read(buffer, toRead);
+        const int c = stream->read(buffer.get(), toRead);
         if (c <= 0)
         {
             vTaskDelay(pdMS_TO_TICKS(1));
             continue;
         }
 
-        if (file.write(buffer, static_cast<size_t>(c)) != static_cast<size_t>(c))
+        if (file.write(buffer.get(), static_cast<size_t>(c)) != static_cast<size_t>(c))
         {
             writeOk = false;
             break;

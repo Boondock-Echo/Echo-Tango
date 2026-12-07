@@ -5,7 +5,7 @@
 #ifndef FIRMWARE_PREFIX
 #define FIRMWARE_PREFIX "TANGO"  // Default fallback
 #endif
-#define FIRMWARE FIRMWARE_PREFIX "-v2.0.0-beta.02e"
+#define FIRMWARE FIRMWARE_PREFIX "-v2.0.0-beta.03a"
 #define CONFIG_VERSION "1.0.0"
 
 // Human-readable product name for UI (browser title, sidebar, API field "product")
@@ -82,6 +82,9 @@
 #define DEFAULT_WIFI_SSID ""
 #define DEFAULT_WIFI_PASSWORD ""
 #define DEFAULT_WIFI_CONNECT_TIMEOUT_MS 30000UL
+#ifndef WIFI_STA_USE_COPY_TX
+#define WIFI_STA_USE_COPY_TX 1
+#endif
 #define DEFAULT_TX_POWER 10
 #define DEFAULT_HOSTNAME "boondock"
 #define MAX_HOSTNAME_LENGTH 63
@@ -91,7 +94,7 @@
 #define DEFAULT_AUDIO_MIN_PRE_RECORD_MS 0
 #define DEFAULT_AUDIO_MAX_PRE_RECORD_MS 10000
 
-#define DEFAULT_AUDIO_THRESHOLD 50  // dB   
+#define DEFAULT_AUDIO_THRESHOLD 25
 #define DEFAULT_AUDIO_MIN_RECORDING_MS 1000
 #define DEFAULT_AUDIO_MAX_RECORDING_MS 30000
 #define DEFAULT_AUDIO_MAX_SD_RECORDING_MS 180000
@@ -158,8 +161,8 @@
 #define DEFAULT_LOG_FILE_EVENT true
 
 // Memory safety reboot thresholds
-#define MEMORY_CRITICAL_HEAP_FREE_KB 30        // 30 KB - trigger reboot if heap free drops below this
-#define MEMORY_CRITICAL_MIN_FREE_HEAP_KB 20    // 20 KB - trigger reboot if min free heap drops below this
+#define MEMORY_CRITICAL_HEAP_FREE_KB 30        // Reboot if current heap stays below this for two samples.
+#define MEMORY_CRITICAL_MIN_FREE_HEAP_KB 20    // Reboot immediately if current heap drops below this.
 #define MEMORY_CRITICAL_LARGEST_BLOCK_KB 50    // 50 KB - trigger reboot if largest free block drops below this
 #define MEMORY_MONITOR_INTERVAL_MS 5000        // Check memory every 5 seconds
 

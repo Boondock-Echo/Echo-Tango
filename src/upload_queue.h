@@ -40,6 +40,7 @@ constexpr const char* kUploadListIndexFileName = "upload_list.idx";
 bool psramQueue_begin();
 bool psramQueue_addRecording(uint8_t* data, size_t dataSize, uint32_t durationMs, float peakDb, time_t recordedAtEpoch, unsigned long recordedAtMs);
 PsramQueueEntry* psramQueue_getNextEntry();
+void psramQueue_finishAttempt(PsramQueueEntry* entry);
 void psramQueue_releaseEntry(PsramQueueEntry* entry);
 void psramQueue_dropOldestEntry(); // Drop oldest entry when queue full (throttled error log; uploads may be stalled)
 size_t psramQueue_getPendingCount();

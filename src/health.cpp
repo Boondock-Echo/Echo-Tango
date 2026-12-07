@@ -5,6 +5,7 @@
 #include <esp_task_wdt.h>
 #include <WiFi.h>
 #include <cstring>
+#include <atomic>
 #include <utility>
 #include <time.h>
 #include <sys/time.h>
@@ -119,9 +120,12 @@ NetworkQualityMetrics health_getNetworkQualityMetrics()
     return g_networkQualityMetrics;
 }
 
-StorageHealthMetrics health_getStorageHealthMetrics()
+StorageHealthMetrics health_getStorageHealthMetrics(bool refresh)
 {
-    storage_updateHealthMetrics();
+    if (refresh)
+    {
+        storage_updateHealthMetrics();
+    }
     return g_storageHealthMetrics;
 }
 
@@ -268,6 +272,76 @@ struct EventSettingsSyncState
     uint32_t lastAttemptMs = 0;
 };
 
+static std::atomic<bool> g_settingsPushRequested{false};
+
+namespace
+{
+    class SettingsSyncSlot
+    {
+    public:
+        SettingsSyncSlot() : acquired_(network_tryBeginSettingsSync()) {}
+        ~SettingsSyncSlot()
+        {
+            if (acquired_)
+                network_endSettingsSync();
+        }
+        explicit operator bool() const { return acquired_; }
+
+    private:
+        bool acquired_;
+    };
+}
+
+void health_requestSettingsPush()
+{
+    g_settingsPushRequested.store(true);
+}
+
+// A local save takes precedence over any cloud settings received before it is pushed.
+static bool serviceLocalSettingsPush(EventSettingsSyncState &state, bool &settingsPulledAfterOnline)
+{
+    if (!g_settingsPushRequested.load())
+    {
+        return false;
+    }
+
+    static uint32_t lastAttemptMs = 0;
+    constexpr uint32_t kRetryMs = 60000;
+    const uint32_t now = millis();
+    if ((lastAttemptMs != 0 && now - lastAttemptMs < kRetryMs) ||
+        !isWiFiConnected() || !hasApiAuthToken() || !network_canUploadAudio())
+    {
+        return true;
+    }
+
+    const SettingsSyncSlot slot;
+    if (!slot)
+        return true;
+
+    lastAttemptMs = now;
+    g_settingsPushRequested.exchange(false);
+    state.pendingJson = String();
+    String stale;
+    while (settings_takeEventUpdate(stale))
+    {
+    }
+    stale = String();
+
+    esp_task_wdt_reset();
+    const bool pushed = network_pushSettingsToServer(settings_getMaskedJsonForServer());
+    esp_task_wdt_reset();
+    if (!pushed)
+    {
+        g_settingsPushRequested.store(true);
+    }
+    else
+    {
+        lastAttemptMs = 0;
+        settingsPulledAfterOnline = true;
+    }
+    return true;
+}
+
 static bool processEventSettingsUpdates(EventSettingsSyncState &state)
 {
     String incoming;
@@ -362,7 +436,7 @@ void maintenanceTask(void *pvParameters)
             
             // Update task health metrics
             updateTaskHealthMetrics(g_healthMetrics.recordTaskHealth, recordTaskHandle, "RecordTask", 8192);
-            updateTaskHealthMetrics(g_healthMetrics.uploadTaskHealth, networkTaskHandle, "NetworkTask", 16384);
+            updateTaskHealthMetrics(g_healthMetrics.uploadTaskHealth, networkTaskHandle, "NetworkTask", kNetworkTaskStackSize);
             updateTaskHealthMetrics(g_healthMetrics.serialTaskHealth, serialTaskHandle, "SerialTask", kSerialTaskStackSize);
             updateTaskHealthMetrics(g_healthMetrics.maintenanceTaskHealth, maintenanceTaskHandle, "MaintenanceTask", 8192);
             updateTaskHealthMetrics(g_healthMetrics.webServerTaskHealth, webServerTaskHandle, "WebServer", 8192);
@@ -424,7 +498,7 @@ void maintenanceTask(void *pvParameters)
             restartTaskIfNeeded(g_healthMetrics.recordTaskHealth, recordTaskHandle,
                                 "RecordTask", recordTask, 8192, 2, 1);
             restartTaskIfNeeded(g_healthMetrics.uploadTaskHealth, networkTaskHandle,
-                              "NetworkTask", networkTask, 16384, 2, 0);
+                              "NetworkTask", networkTask, kNetworkTaskStackSize, 2, 0);
             restartTaskIfNeeded(g_healthMetrics.serialTaskHealth, serialTaskHandle,
                                 "SerialTask", serialTask, kSerialTaskStackSize, 3, 0);
             restartTaskIfNeeded(g_healthMetrics.webServerTaskHealth, webServerTaskHandle, 
@@ -528,7 +602,8 @@ void maintenanceTask(void *pvParameters)
             }
         }
         
-        if (processEventSettingsUpdates(eventSettings))
+        const bool localSettingsPushPending = serviceLocalSettingsPush(eventSettings, settingsPulledAfterOnline);
+        if (!localSettingsPushPending && processEventSettingsUpdates(eventSettings))
             settingsPulledAfterOnline = true;
 
         // Nightly monthly summary update (runs at maintenance hour, e.g., 3 AM)
@@ -586,19 +661,16 @@ void maintenanceTask(void *pvParameters)
                 }
 
                 // Nightly settings push (once per day)
-                if (!nightlySettingsPushedToday && isWiFiConnected() && settingsPulledAfterOnline &&
+                if (!localSettingsPushPending && !nightlySettingsPushedToday && isWiFiConnected() && settingsPulledAfterOnline &&
                     eventSettings.pendingJson.length() == 0 && !settings_hasQueuedEventUpdate())
                 {
-                    String maskedJson = settings_getMaskedJsonForServer();
-                    esp_task_wdt_reset(); // Feed watchdog before potentially long network operation
-                    bool ok = network_pushSettingsToServer(maskedJson);
-                    esp_task_wdt_reset(); // Feed watchdog after network operation
-                    if (ok)
+                    const SettingsSyncSlot slot;
+                    if (slot)
                     {
-                        nightlySettingsPushedToday = true;
-                    }
-                    else
-                    {
+                        String maskedJson = settings_getMaskedJsonForServer();
+                        esp_task_wdt_reset();
+                        nightlySettingsPushedToday = network_pushSettingsToServer(maskedJson);
+                        esp_task_wdt_reset();
                     }
                 }
             }
@@ -608,23 +680,24 @@ void maintenanceTask(void *pvParameters)
         // Only attempt once after WiFi is connected and time is valid.
         // Mark as attempted regardless of success/failure to prevent retries.
         // Also check WiFi.status() for more reliable connection detection
-        if (!settingsPulledAfterOnline && isWiFiConnected() && WiFi.status() == WL_CONNECTED &&
+        if (!localSettingsPushPending && !settingsPulledAfterOnline && isWiFiConnected() && WiFi.status() == WL_CONNECTED &&
             timeKeeper().timeIsValid() && hasApiAuthToken())
         {
-            // Mark as attempted immediately to prevent retries
-            settingsPulledAfterOnline = true;
-
             String serverJson;
-            esp_task_wdt_reset(); // Feed watchdog before potentially long network operation
-            if (network_pullSettingsFromServer(serverJson) && serverJson.length() > 0)
+            bool pulled = false;
             {
-                esp_task_wdt_reset(); // Feed watchdog after network operation, before settings apply
-                settings_applyJsonFromServer(serverJson);
+                const SettingsSyncSlot slot;
+                if (slot)
+                {
+                    settingsPulledAfterOnline = true;
+                    esp_task_wdt_reset();
+                    pulled = network_pullSettingsFromServer(serverJson);
+                    esp_task_wdt_reset();
+                }
             }
-            else
+            if (pulled && serverJson.length() > 0)
             {
-                esp_task_wdt_reset(); // Feed watchdog after failed network operation
-                // Settings pull failed - don't retry, will try again on next reboot/WiFi reconnect
+                settings_applyJsonFromServer(serverJson);
             }
         }
         
