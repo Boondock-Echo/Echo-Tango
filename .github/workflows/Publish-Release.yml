@@ -74,10 +74,12 @@ jobs:
           pio run --environment TANGO --environment ECHO
           for product in TANGO ECHO; do
             mkdir -p "release/$product"
-            cp ".pio/build/$product/firmware.bin" "release/$product/"
+            for binary in bootloader.bin firmware.bin partitions.bin; do
+              test -s ".pio/build/$product/$binary"
+              cp ".pio/build/$product/$binary" "release/$product/"
+            done
             (
               cd "release/$product"
-              test -s firmware.bin
               sha256sum firmware.bin > firmware.bin.sha256
             )
           done
@@ -123,14 +125,27 @@ jobs:
           COMMIT: ${{ needs.build.outputs.commit }}
           ASSET_DIR: ${{ runner.temp }}/firmware-release/${{ matrix.product }}
         run: |
-          (cd "$ASSET_DIR" && sha256sum --check firmware.bin.sha256)
+          prepare_assets() {
+            local directory="$1" binary
+            assets=()
+            for binary in bootloader.bin firmware.bin partitions.bin; do
+              if [[ ! -s "$directory/$binary" ]]; then
+                echo "::error::Missing or empty release binary: $binary"
+                return 1
+              fi
+              assets+=("$directory/$binary")
+            done
+            (cd "$directory" && sha256sum --check firmware.bin.sha256)
+            assets+=("$directory/firmware.bin.sha256")
+          }
+
+          prepare_assets "$ASSET_DIR"
           model="${PRODUCT,,}"
           title="$PRODUCT-$VERSION"
           prerelease=false
           if [[ "$VERSION" == *-* ]]; then
             prerelease=true
           fi
-          assets=("$ASSET_DIR/firmware.bin" "$ASSET_DIR/firmware.bin.sha256")
 
           release_state() {
             gh release view "$1" --json isDraft,isImmutable,name
@@ -183,12 +198,12 @@ jobs:
               echo "::error::Numbered release $tag already exists with a different title"
               exit 1
             else
-              # Use the already-published binary if a previous run stopped before updating latest.
+              # Reuse the published assets if a previous run stopped before updating latest.
               published_dir="$(mktemp -d)"
               gh release download "$tag" --dir "$published_dir" \
-                --pattern firmware.bin --pattern firmware.bin.sha256
-              (cd "$published_dir" && sha256sum --check firmware.bin.sha256)
-              assets=("$published_dir/firmware.bin" "$published_dir/firmware.bin.sha256")
+                --pattern bootloader.bin --pattern firmware.bin \
+                --pattern partitions.bin --pattern firmware.bin.sha256
+              prepare_assets "$published_dir"
             fi
           else
             gh release create "$tag" "${assets[@]}" --verify-tag --title "$title" \
