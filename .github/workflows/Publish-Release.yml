@@ -125,89 +125,56 @@ jobs:
           COMMIT: ${{ needs.build.outputs.commit }}
           ASSET_DIR: ${{ runner.temp }}/firmware-release/${{ matrix.product }}
         run: |
-          prepare_assets() {
-            local directory="$1" binary
-            assets=()
-            for binary in bootloader.bin firmware.bin partitions.bin; do
-              if [[ ! -s "$directory/$binary" ]]; then
-                echo "::error::Missing or empty release binary: $binary"
-                return 1
-              fi
-              assets+=("$directory/$binary")
-            done
-            (cd "$directory" && sha256sum --check firmware.bin.sha256)
-            assets+=("$directory/firmware.bin.sha256")
-          }
+          assets=()
+          for binary in bootloader.bin firmware.bin partitions.bin; do
+            if [[ ! -s "$ASSET_DIR/$binary" ]]; then
+              echo "::error::Missing or empty release binary: $binary"
+              exit 1
+            fi
+            assets+=("$ASSET_DIR/$binary")
+          done
+          (cd "$ASSET_DIR" && sha256sum --check firmware.bin.sha256)
+          assets+=("$ASSET_DIR/firmware.bin.sha256")
 
-          prepare_assets "$ASSET_DIR"
           model="${PRODUCT,,}"
           title="$PRODUCT-$VERSION"
+          numbered_tag="${model^}_${VERSION}"
           prerelease=false
           if [[ "$VERSION" == *-* ]]; then
             prerelease=true
           fi
 
-          release_state() {
-            gh release view "$1" --json isDraft,isImmutable,name
-          }
-
-          publish_rolling() {
+          publish_release() {
             local tag="$1" state previous ref="refs/tags/$1"
             local notes="Firmware $title built from commit $COMMIT."
-            state="$(release_state "$tag" 2>/dev/null)" || state=
+            local -a release_options=(--latest=false) create_options=()
+            if [[ "$tag" == "$numbered_tag" ]]; then
+              release_options=()
+              create_options=(--generate-notes)
+            fi
+
+            state="$(gh release view "$tag" --json isImmutable 2>/dev/null)" || state=
             if [[ -n "$state" ]] && jq -e '.isImmutable' <<< "$state" >/dev/null; then
-              echo "::error::Release $tag is immutable and cannot be rolled forward"
+              echo "::error::Release $tag is immutable and cannot be replaced"
               return 1
             fi
+
             previous="$(git ls-remote --tags --refs origin "$ref" | cut -f1)"
             git push --force-with-lease="$ref:$previous" origin "$COMMIT:$ref"
             if [[ -n "$state" ]]; then
               gh release upload "$tag" "${assets[@]}" --clobber
               gh release edit "$tag" --title "$title" --notes "$notes" --draft=false \
-                --prerelease="$prerelease" --latest=false
+                --prerelease="$prerelease" "${release_options[@]}"
             else
               gh release create "$tag" "${assets[@]}" --verify-tag --title "$title" \
-                --notes "$notes" --prerelease="$prerelease" --latest=false
+                --notes "$notes" --prerelease="$prerelease" "${release_options[@]}" "${create_options[@]}"
             fi
           }
 
           if [[ "$RELEASE_TYPE" == beta ]]; then
-            publish_rolling "beta-$model"
+            publish_release "beta-$model"
             exit 0
           fi
 
-          tag="${model^}_${VERSION}"
-          ref="refs/tags/$tag"
-          # Accept the original tag on a retry, including existing annotated tags.
-          existing_tag="$(git ls-remote --tags --refs origin "$ref")"
-          if [[ -n "$existing_tag" ]]; then
-            git fetch origin "$ref"
-            if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$COMMIT" ]]; then
-              echo "::error::Numbered tag $tag already points to a different commit"
-              exit 1
-            fi
-          else
-            git push origin "$COMMIT:$ref"
-          fi
-
-          if state="$(release_state "$tag" 2>/dev/null)"; then
-            if jq -e '.isDraft' <<< "$state" >/dev/null; then
-              gh release upload "$tag" "${assets[@]}" --clobber
-              gh release edit "$tag" --title "$title" --draft=false --prerelease="$prerelease"
-            elif [[ "$(jq -r '.name' <<< "$state")" != "$title" ]]; then
-              echo "::error::Numbered release $tag already exists with a different title"
-              exit 1
-            else
-              # Reuse the published assets if a previous run stopped before updating latest.
-              published_dir="$(mktemp -d)"
-              gh release download "$tag" --dir "$published_dir" \
-                --pattern bootloader.bin --pattern firmware.bin \
-                --pattern partitions.bin --pattern firmware.bin.sha256
-              prepare_assets "$published_dir"
-            fi
-          else
-            gh release create "$tag" "${assets[@]}" --verify-tag --title "$title" \
-              --generate-notes --prerelease="$prerelease"
-          fi
-
-          publish_rolling "latest-$model"
+          publish_release "$numbered_tag"
+          publish_release "latest-$model"
