@@ -80,6 +80,7 @@ bool network_isCircuitBreakerOpen(size_t endpointIndex); // Check if circuit bre
 void network_resetCircuitBreaker(size_t endpointIndex); // Reset circuit breaker for endpoint
 uint32_t network_calculateAdaptiveBackoff(size_t endpointIndex, uint32_t baseBackoffMs); // Calculate adaptive backoff based on network quality
 
+void network_drainEvents();
 void network_drainEventsUntilMillis(unsigned long deadlineMs);
 
 #if defined(ECHO)

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -1592,7 +1593,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 						  static_cast<unsigned>(g_mutexMetrics.totalAttempts));
 			}
 
-			sendEvent("audio_upload_skipped", "{\"reason\":\"busy\"}");
+			// sendEvent("audio_upload_skipped", "{\"reason\":\"busy\"}");
 			setUploadFailureReason("mutex_timeout");
 			return false;
 		}
@@ -1729,7 +1730,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 								}
 								else
 								{
-									sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
+									// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
 									setUploadFailureReason("open_failed");
 									if (uploadMutex != nullptr)
 									{
@@ -1741,7 +1742,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 							else
 							{
 								queueDir.close();
-								sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
+								// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
 								setUploadFailureReason("open_failed");
 								if (uploadMutex != nullptr)
 								{
@@ -1752,7 +1753,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 						}
 						else
 						{
-							sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
+							// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
 							setUploadFailureReason("open_failed");
 							if (uploadMutex != nullptr)
 							{
@@ -1764,7 +1765,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				}
 				else
 				{
-					sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
+					// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
 					setUploadFailureReason("open_failed");
 					if (uploadMutex != nullptr)
 					{
@@ -1775,7 +1776,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			}
 			else
 			{
-				sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
+				// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
 				setUploadFailureReason("open_failed");
 				if (uploadMutex != nullptr)
 				{
@@ -1944,7 +1945,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			audioFile = sd_bus::open(sourcePath, FILE_READ);
 			if (!audioFile)
 			{
-				sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
+				// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
 				setUploadFailureReason("open_failed");
 				break;
 			}
@@ -2304,7 +2305,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			uploadEventData["speed_x"] = uploadSpeedX;
 			String uploadEventMessage;
 			serializeJson(uploadEventData, uploadEventMessage);
-			sendEvent("audio_upload_success", uploadEventMessage);
+			// sendEvent("audio_upload_success", uploadEventMessage);
 
 			// Print upload success event to terminal in JSON format
 			StaticJsonDocument<512> terminalDoc;
@@ -3404,6 +3405,32 @@ void network_reconnectWiFi()
 	}
 }
 
+#if EVENT_DEBUG_LOGS
+// Event debug output goes straight to the terminal JSON path so it is not gated by log.serialInfo / serialEvent.
+static void eventDebugPrintf(const char *format, ...)
+{
+	char buffer[256];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(buffer, sizeof(buffer), format, args);
+	va_end(args);
+
+	StaticJsonDocument<384> terminalDoc;
+	terminalDoc["tm"] = getFormattedTimeWithTimezone();
+	terminalDoc["ty"] = "event";
+	terminalDoc["ev"] = "event_debug";
+	terminalDoc["ms"] = buffer;
+	terminalDoc["mc"] = getDeviceId();
+	terminalDoc["si"] = getSessionId();
+	String terminalJson;
+	serializeJson(terminalDoc, terminalJson);
+	serialWriteJsonAtomic(terminalJson);
+}
+#define EVENT_DEBUG_LOGF(...) eventDebugPrintf(__VA_ARGS__)
+#else
+#define EVENT_DEBUG_LOGF(...) ((void)0)
+#endif
+
 // Queue event for async sending
 void sendEvent(const String &type, const String &message, JsonObject *settings)
 {
@@ -3447,7 +3474,17 @@ void sendEvent(const String &type, const String &message, JsonObject *settings)
 #if defined(ECHO)
 		g_eventDroppedQueueFull.fetch_add(1, std::memory_order_relaxed);
 #endif
+#if EVENT_DEBUG_LOGS
+		EVENT_DEBUG_LOGF("[EventDebug] Queue full, dropped event: type=%s", entry.eventType);
+#endif
 	}
+#if EVENT_DEBUG_LOGS
+	else
+	{
+		EVENT_DEBUG_LOGF("[EventDebug] Queued event: type=%s (queued=%u)",
+				 entry.eventType, static_cast<unsigned>(uxQueueMessagesWaiting(queue)));
+	}
+#endif
 }
 
 static void queueSettingsFromEventResponse(JsonObjectConst response)
@@ -3485,6 +3522,9 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 	if (!isWiFiConnected())
 	{
 		logDebugf("[Event] Dropping event (WiFi not connected): type=%s", entry.eventType);
+#if EVENT_DEBUG_LOGS
+		EVENT_DEBUG_LOGF("[EventDebug] Dropped event (WiFi disconnected): type=%s", entry.eventType);
+#endif
 		return;
 	}
 	if (wifiConnectedAtMs > 0)
@@ -3493,9 +3533,15 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 		if (timeSinceWiFiConnect < kEventSendDelayAfterWiFiConnectMs)
 		{
 			xQueueSendToFront(eventQueue, &entry, 0);
+#if EVENT_DEBUG_LOGS
+			EVENT_DEBUG_LOGF("[EventDebug] Deferred event (WiFi warmup %lums): type=%s", timeSinceWiFiConnect, entry.eventType);
+#endif
 			return;
 		}
 	}
+#if EVENT_DEBUG_LOGS
+	EVENT_DEBUG_LOGF("[EventDebug] Sending event: type=%s", entry.eventType);
+#endif
 	DynamicJsonDocument doc(2048);
 	doc["event_type"] = entry.eventType;
 	doc["mac_address"] = getDeviceId();
@@ -3717,6 +3763,10 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 	}
 	if (!sent)
 	{
+#if EVENT_DEBUG_LOGS
+		EVENT_DEBUG_LOGF("[EventDebug] Failed to send event: type=%s (elapsed=%lums)",
+				 entry.eventType, millis() - eventSendStartMs);
+#endif
 		if (deviceStartupMs > 0)
 		{
 			unsigned long timeSinceStartup = millis() - deviceStartupMs;
@@ -3730,6 +3780,49 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 			logWarnf("[Network] Event failed to send to server (event_type: %s)\n", entry.eventType);
 		}
 	}
+#if EVENT_DEBUG_LOGS
+	else
+	{
+		EVENT_DEBUG_LOGF("[EventDebug] Sent event OK: type=%s (elapsed=%lums)",
+				 entry.eventType, millis() - eventSendStartMs);
+	}
+#endif
+}
+
+void network_drainEvents()
+{
+	const QueueHandle_t queue = eventQueue.load();
+	if (queue == nullptr)
+	{
+		return;
+	}
+#if EVENT_DEBUG_LOGS
+	size_t drainedCount = 0;
+	const unsigned long drainStartMs = millis();
+#endif
+	while (eventConnectionReady())
+	{
+		EventQueueEntry entry;
+		if (xQueueReceive(queue, &entry, 0) != pdTRUE)
+		{
+			break;
+		}
+		runEventSendForEntry(entry);
+#if EVENT_DEBUG_LOGS
+		++drainedCount;
+#endif
+		esp_task_wdt_reset();
+		vTaskDelay(pdMS_TO_TICKS(1));
+	}
+#if EVENT_DEBUG_LOGS
+	if (drainedCount > 0)
+	{
+		EVENT_DEBUG_LOGF("[EventDebug] Drained %u event(s) in %lums (remaining=%u)",
+				 static_cast<unsigned>(drainedCount),
+				 millis() - drainStartMs,
+				 static_cast<unsigned>(uxQueueMessagesWaiting(queue)));
+	}
+#endif
 }
 
 void network_drainEventsUntilMillis(unsigned long deadlineMs)

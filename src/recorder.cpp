@@ -1342,26 +1342,26 @@ namespace
         summary += finishedRecordingPath;
         logInfof("%s", summary.c_str());
 
-        // Send record_end event
-        DynamicJsonDocument endDoc(512);
-        endDoc["path"] = finishedRecordingPath;
-        if (isEpochValid(recordingStartEpoch))
+        // Send record_end event only on silence (not max_duration or other stops)
+        if (stopReason != nullptr && strcmp(stopReason, "silence") == 0)
         {
-            endDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
-        }
-        endDoc["durationMs"] = durationMs;
-        endDoc["sample_rate"] = appSettings.audio.sampleRate;
-        if (currentRecordingMaxDb > -120.0f)
-        {
-            endDoc["peakDb"] = currentRecordingMaxDb;
-        }
-        if (stopReason != nullptr)
-        {
+            DynamicJsonDocument endDoc(512);
+            endDoc["path"] = finishedRecordingPath;
+            if (isEpochValid(recordingStartEpoch))
+            {
+                endDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
+            }
+            endDoc["durationMs"] = durationMs;
+            endDoc["sample_rate"] = appSettings.audio.sampleRate;
+            if (currentRecordingMaxDb > -120.0f)
+            {
+                endDoc["peakDb"] = currentRecordingMaxDb;
+            }
             endDoc["endReason"] = String(stopReason);
+            String endJson;
+            serializeJson(endDoc, endJson);
+            sendEvent("record_end", endJson);
         }
-        String endJson;
-        serializeJson(endDoc, endJson);
-        sendEvent("record_end", endJson);
         
         // Print recording stop event to terminal in JSON format
         StaticJsonDocument<512> terminalDoc;
@@ -1589,13 +1589,17 @@ namespace
                   currentRecordingPath.c_str(), 
                   currentPreRecordMsApplied);
 
-        DynamicJsonDocument recDoc(256);
-        recDoc["path"] = currentRecordingPath;
-        recDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
-        recDoc["sample_rate"] = appSettings.audio.sampleRate;
-        String recJson;
-        serializeJson(recDoc, recJson);
-        sendEvent("record_begin", recJson);
+        // Send record_begin event only on a new recording (not a split continuation)
+        if (prependPreRecord)
+        {
+            DynamicJsonDocument recDoc(256);
+            recDoc["path"] = currentRecordingPath;
+            recDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
+            recDoc["sample_rate"] = appSettings.audio.sampleRate;
+            String recJson;
+            serializeJson(recDoc, recJson);
+            sendEvent("record_begin", recJson);
+        }
         
         // Print recording start event to terminal in JSON format
         StaticJsonDocument<512> terminalDoc;

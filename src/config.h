@@ -221,6 +221,11 @@
 // At most once per interval, evaluate full-reboot (includes secondary WAN probe when past deadline).
 #define CLOUD_PATH_FULL_REBOOT_EVAL_INTERVAL_MS (60UL * 1000UL)
 
+// Event debugging logs: set to 1 to print event queue/send status to logs, 0 to disable.
+#ifndef EVENT_DEBUG_LOGS
+#define EVENT_DEBUG_LOGS 1
+#endif
+
 #if defined(ECHO)
 #define ECHO_MQTT_BROKER_HOST "mqtt.boondockecho.com"
 #define ECHO_MQTT_BROKER_PORT   1883

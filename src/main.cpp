@@ -350,7 +350,7 @@ void sendConfigMessage(bool mutexAlreadyHeld)
     recorderEventData["config"] = recorderDoc;
     String recorderEventMessage;
     serializeJson(recorderEventData, recorderEventMessage);
-    sendEvent("config", recorderEventMessage);
+    // sendEvent("config", recorderEventMessage);
     
     // Second message: General settings
     DynamicJsonDocument generalDoc(1024);
@@ -384,7 +384,7 @@ void sendConfigMessage(bool mutexAlreadyHeld)
     generalEventData["config"] = generalDoc;
     String generalEventMessage;
     serializeJson(generalEventData, generalEventMessage);
-    sendEvent("config", generalEventMessage);
+    // sendEvent("config", generalEventMessage);
     
     // Acquire Serial mutex to prevent interleaving with CLI command output.
     // Skip acquisition if caller already holds it (e.g., from serial command handler).
