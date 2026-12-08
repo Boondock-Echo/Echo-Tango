@@ -210,6 +210,4 @@ jobs:
               --generate-notes --prerelease="$prerelease"
           fi
 
-          if [[ "$prerelease" == false ]]; then
-            publish_rolling "latest-$model"
-          fi
+          publish_rolling "latest-$model"
