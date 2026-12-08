@@ -426,10 +426,13 @@ void networkTask(void *pvParameters)
     {
         esp_task_wdt_reset();
         network_serviceCloudPath();
-        const bool uploadDidWork = handleUploadOne();
-        if (!uploadDidWork && !g_networkTaskShutdownRequested)
+        if (!g_networkTaskShutdownRequested)
         {
-            network_drainEventsUntilMillis(millis() + 120);
+            network_drainEvents();
+        }
+        if (!g_networkTaskShutdownRequested)
+        {
+            handleUploadOne();
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }

@@ -2440,7 +2440,7 @@ bool settings_save()
         eventData["message"] = "Settings updated";
         String eventMessage;
         serializeJson(eventData, eventMessage);
-        sendEvent("settings_updated", eventMessage);
+        // sendEvent("settings_updated", eventMessage);
     }
     
     return ok;
@@ -3164,7 +3164,7 @@ static void sendSettingChangeEvent(const char *key,
 
     String payload;
     serializeJson(doc, payload);
-    sendEvent("setting_changed", payload);
+    // sendEvent("setting_changed", payload);
 }
 
 static void settings_save_task(void *pvParameters)
