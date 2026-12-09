@@ -208,24 +208,6 @@ NetworkQualityMetrics g_networkQualityMetrics = {};
 // Endpoint health metrics (file scope for access from other files)
 EndpointHealthMetrics g_endpointHealthMetrics[kApiEndpointCount] = {};
 
-// Upload mutex reference for heartbeat "not busy" check from network_loop (set by ensureUploadResources)
-static SemaphoreHandle_t s_uploadMutexForHeartbeat = nullptr;
-
-// Returns true if upload mutex is free (not held). Used to send heartbeat only when not busy with upload.
-static bool isUploadMutexFree()
-{
-	if (s_uploadMutexForHeartbeat == nullptr)
-	{
-		return false;
-	}
-	if (xSemaphoreTake(s_uploadMutexForHeartbeat, 0) != pdTRUE)
-	{
-		return false;
-	}
-	xSemaphoreGive(s_uploadMutexForHeartbeat);
-	return true;
-}
-
 static uint16_t getUploadPort(size_t idx)
 {
 	return appSettings.upload.apiPorts[idx];
@@ -392,7 +374,6 @@ namespace
 			{
 				Serial.println("Failed to create upload mutex");
 			}
-			s_uploadMutexForHeartbeat = uploadMutex;
 		}
 	}
 
@@ -986,7 +967,7 @@ bool network_hasAnyWiFiCredentials()
 	return false;
 }
 
-void network_begin()
+void network_prepare()
 {
 	ensureUploadResources();
 	apiEndpointsInitialized = false;
@@ -1022,9 +1003,11 @@ void network_begin()
 
 	wifiEverConnected = false;
 	wifiDisconnectLogged = false;
+}
 
-	// Note: AP mode is started from main.cpp when no credentials are detected
-	// This function is only called when credentials exist
+void network_begin()
+{
+	network_prepare();
 	connectToWiFi();
 }
 
@@ -1299,7 +1282,7 @@ void network_loop()
 			lastWiFiReconnectAttemptMs = 0;
 		}
 
-		// Periodic heartbeat to server (once per minute, when not busy with upload)
+		// Queue a heartbeat once per minute while connected. NetworkTask sends it between transfers.
 		unsigned long now = millis();
 		if (firstConnectedInElseMs == 0)
 		{
@@ -1309,7 +1292,7 @@ void network_loop()
 		constexpr unsigned long kHeartbeatDelayAfterConnectMs = 3000;
 		bool intervalElapsed = (lastHeartbeatMs == 0 || (now - lastHeartbeatMs >= kHeartbeatIntervalMs));
 		bool pastConnectDelay = (now - firstConnectedInElseMs >= kHeartbeatDelayAfterConnectMs);
-		if (intervalElapsed && pastConnectDelay && isUploadMutexFree())
+		if (intervalElapsed && pastConnectDelay)
 		{
 			RecordingStats sessionStats = recorder_getSessionStats();
 			SystemHealthMetrics metrics = health_getHealthMetrics();
@@ -3690,7 +3673,7 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 						{
 							if (setApiAuthToken(authToken))
 							{
-								logWarnf("[Event] API bearer token stored/refreshed");
+								logLocalWarnf("[Event] API bearer token stored/refreshed");
 							}
 							else
 							{

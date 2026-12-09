@@ -23,6 +23,7 @@ struct UploadRequest
 	uint8_t* psramData = nullptr; // Pointer to PSRAM buffer containing WAV file data
 };
 
+void network_prepare(); // Initialize networking without waiting for a Wi-Fi connection.
 void network_begin();
 void network_loop();
 void network_serviceCloudPath(); // Run automatic recovery between NetworkTask transfers.
