@@ -982,24 +982,13 @@ void network_prepare()
 	}
 
 	WiFi.disconnect(true, true);
-	// Ensure WiFi is in station mode only (not AP or mixed mode)
-	// This is critical when WiFi credentials are configured
-	WiFi.mode(WIFI_STA);
 	const String &hostname = getLocalHostname();
 	if (!WiFi.setHostname(hostname.c_str()))
 	{
 		logWarnf("[WiFi] Failed to set DHCP hostname to %s", hostname.c_str());
 	}
-	network_reinitializeWiFi();
 
 	ensureEventQueue();
-
-	// Apply WiFi TX power setting
-	uint8_t esp32TxPower = mapWifiTxPowerLevel(appSettings.wifiTxPower);
-	esp_wifi_set_max_tx_power(esp32TxPower);
-
-	// Initialize device ID (fetches MAC address once and stores it)
-	const String &deviceId = getDeviceId();
 
 	wifiEverConnected = false;
 	wifiDisconnectLogged = false;
@@ -1061,14 +1050,6 @@ void network_loop()
 
 		// Best-effort CDN sync for system files (SPA + notification sounds).
 		system_assets_syncFromCdnBestEffort();
-
-		// Log endpoint resets
-		for (size_t i = 0; i < kApiEndpointCount; ++i)
-		{
-			if (apiEndpointStates[i].host != nullptr)
-			{
-			}
-		}
 	}
 
 	if (deferredWiFiEvent.lostIp)
@@ -3808,32 +3789,7 @@ void network_drainEvents()
 #endif
 }
 
-void network_drainEventsUntilMillis(unsigned long deadlineMs)
-{
-	const QueueHandle_t queue = eventQueue.load();
-	if (queue == nullptr)
-	{
-		return;
-	}
-	while (static_cast<long>(deadlineMs - millis()) > 0 && eventConnectionReady())
-	{
-		EventQueueEntry entry;
-		if (xQueueReceive(queue, &entry, 0) != pdTRUE)
-		{
-			return;
-		}
-		runEventSendForEntry(entry);
-		esp_task_wdt_reset();
-		vTaskDelay(pdMS_TO_TICKS(1));
-	}
-}
-
 #if defined(ECHO)
-void network_pumpEventsOnce()
-{
-	network_drainEventsUntilMillis(millis() + 1);
-}
-
 void network_echoGetEventDropStats(unsigned long *droppedTooOld, unsigned long *droppedNoTime,
 								   unsigned long *droppedQueueFull)
 {

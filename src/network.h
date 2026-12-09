@@ -82,10 +82,8 @@ void network_resetCircuitBreaker(size_t endpointIndex); // Reset circuit breaker
 uint32_t network_calculateAdaptiveBackoff(size_t endpointIndex, uint32_t baseBackoffMs); // Calculate adaptive backoff based on network quality
 
 void network_drainEvents();
-void network_drainEventsUntilMillis(unsigned long deadlineMs);
 
 #if defined(ECHO)
-void network_pumpEventsOnce();
 void network_echoGetEventDropStats(unsigned long *droppedTooOld, unsigned long *droppedNoTime,
 								   unsigned long *droppedQueueFull);
 #endif
