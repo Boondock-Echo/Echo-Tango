@@ -477,7 +477,6 @@ See `settings.cpp` (`STATUS` handler) for the authoritative field set.
   "ty": "config",
   "fw": "<firmware_version>",
   "ss": "<wifi_ssid>"|"",
-  "sie": true|false,
   "rte": true|false,
   "usc": true|false,
   "rsc": true|false,
@@ -598,22 +597,10 @@ See `settings.cpp` (`STATUS` handler) for the authoritative field set.
 | `ss` | ssid | string | WiFi network name |
 | `pw` | password | string | WiFi password (WPA/WPA2 PSK) |
 | `ctm` | connectTimeoutMs | integer | Connection timeout in milliseconds |
-| `sie` | staticIpEnabled | boolean | Enable static IP configuration |
-| `sip` | staticIp | string | Static IPv4 address |
-| `ssn` | staticSubnet | string | Subnet mask |
-| `sgt` | staticGateway | string | Default gateway |
-| `sd1` | staticDns1 | string | Primary DNS server |
-| `sd2` | staticDns2 | string | Secondary DNS server |
 
 **CLI Shortcuts**:
 - `ssid0`, `ssid1`, `ssid2` → `wifi[0].ssid`, `wifi[1].ssid`, `wifi[2].ssid`
 - `pass0`, `pass1`, `pass2` → `wifi[0].password`, `wifi[1].password`, `wifi[2].password`
-- `static0`, `static1`, `static2` → `wifi[0].staticIpEnabled`, etc.
-- `ip0`, `ip1`, `ip2` → `wifi[0].staticIp`, etc.
-- `subnet0`, `subnet1`, `subnet2` → `wifi[0].staticSubnet`, etc.
-- `gateway0`, `gateway1`, `gateway2` → `wifi[0].staticGateway`, etc.
-- `dns10`, `dns11`, `dns12` → `wifi[0].staticDns1`, etc.
-- `dns20`, `dns21`, `dns22` → `wifi[0].staticDns2`, etc.
 
 ---
 
@@ -744,7 +731,6 @@ In `config` type messages, these codes are used:
 | Code | Full Name | Maps To |
 |------|-----------|---------|
 | `ss` | ssid | `wifi[0].ssid` |
-| `sie` | staticIpEnabled | `wifi[0].staticIpEnabled` |
 | `rte` | rtcEnabled | `rtc.enabled` |
 | `usc` | useSdCard | `sdCard.useSdCard` |
 | `rsc` | recordToSdCard | `sdCard.recordToSdCard` |

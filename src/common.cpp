@@ -48,9 +48,9 @@ AppSettings appSettings = []() {
 
     // Initialize WiFi settings with properly allocated strings
     // These will be freed by assignStringField when settings are updated
-    settings.wifi[0] = {allocateString(DEFAULT_WIFI_SSID), allocateString(DEFAULT_WIFI_PASSWORD), DEFAULT_WIFI_CONNECT_TIMEOUT_MS, false, {0}, {0}, {0}, {0}, {0}};
-    settings.wifi[1] = {allocateString(""), allocateString(""), DEFAULT_WIFI_CONNECT_TIMEOUT_MS, false, {0}, {0}, {0}, {0}, {0}};
-    settings.wifi[2] = {allocateString(""), allocateString(""), DEFAULT_WIFI_CONNECT_TIMEOUT_MS, false, {0}, {0}, {0}, {0}, {0}};
+    settings.wifi[0] = {allocateString(DEFAULT_WIFI_SSID), allocateString(DEFAULT_WIFI_PASSWORD), DEFAULT_WIFI_CONNECT_TIMEOUT_MS};
+    settings.wifi[1] = {allocateString(""), allocateString(""), DEFAULT_WIFI_CONNECT_TIMEOUT_MS};
+    settings.wifi[2] = {allocateString(""), allocateString(""), DEFAULT_WIFI_CONNECT_TIMEOUT_MS};
 
     settings.audio.sampleRate = DEFAULT_AUDIO_SAMPLE_RATE;
     settings.audio.bufferSamples = kAudioBufferSamples;

@@ -367,7 +367,6 @@ void sendConfigMessage(bool mutexAlreadyHeld)
         generalDoc["ss"] = "";
     }
     
-    generalDoc["sie"] = appSettings.wifi[0].staticIpEnabled;
     generalDoc["rte"] = appSettings.rtc.enabled;
     generalDoc["usc"] = appSettings.sdCard.useSdCard;
     generalDoc["oh"] = appSettings.timezone.offsetHours;

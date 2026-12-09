@@ -135,12 +135,6 @@ namespace JsonKeys {
     constexpr const char* SSID = "ss";
     constexpr const char* PASSWORD = "pw";
     constexpr const char* CONNECT_TIMEOUT_MS = "ctm";
-    constexpr const char* STATIC_IP_ENABLED = "sie";
-    constexpr const char* STATIC_IP = "sip";
-    constexpr const char* STATIC_SUBNET = "ssn";
-    constexpr const char* STATIC_GATEWAY = "sgt";
-    constexpr const char* STATIC_DNS1 = "sd1";
-    constexpr const char* STATIC_DNS2 = "sd2";
     
     // Audio fields
     constexpr const char* SAMPLE_RATE = "sr";
@@ -983,17 +977,6 @@ static void applyWifiSettings(size_t idx, const JsonObject &w)
         }
     }
 
-    if (w.containsKey(JsonKeys::STATIC_IP_ENABLED))
-    {
-        bool newValue = w[JsonKeys::STATIC_IP_ENABLED].as<bool>();
-        if (wifi.staticIpEnabled != newValue)
-        {
-            String key = String("wifi[") + idx + "].staticIpEnabled";
-            logSettingChange(key.c_str(), boolToString(wifi.staticIpEnabled), boolToString(newValue));
-            wifi.staticIpEnabled = newValue;
-        }
-    }
-
     auto assignCharArray = [](char *destination, size_t capacity, const char *source)
     {
         if (capacity == 0)
@@ -1016,11 +999,6 @@ static void applyWifiSettings(size_t idx, const JsonObject &w)
         size_t size;
         const char *name;
     } charFields[] = {
-        {JsonKeys::STATIC_IP, wifi.staticIp, sizeof(wifi.staticIp), "staticIp"},
-        {JsonKeys::STATIC_SUBNET, wifi.staticSubnet, sizeof(wifi.staticSubnet), "staticSubnet"},
-        {JsonKeys::STATIC_GATEWAY, wifi.staticGateway, sizeof(wifi.staticGateway), "staticGateway"},
-        {JsonKeys::STATIC_DNS1, wifi.staticDns1, sizeof(wifi.staticDns1), "staticDns1"},
-        {JsonKeys::STATIC_DNS2, wifi.staticDns2, sizeof(wifi.staticDns2), "staticDns2"},
     };
 
     for (const auto &entry : charFields)
@@ -1224,12 +1202,6 @@ static void appSettingsToJson(DynamicJsonDocument &doc)
         w[JsonKeys::SSID] = ssid;
         w[JsonKeys::PASSWORD] = pass;
         w[JsonKeys::CONNECT_TIMEOUT_MS] = appSettings.wifi[i].connectTimeoutMs;
-        w[JsonKeys::STATIC_IP_ENABLED] = appSettings.wifi[i].staticIpEnabled;
-        w[JsonKeys::STATIC_IP] = appSettings.wifi[i].staticIp;
-        w[JsonKeys::STATIC_SUBNET] = appSettings.wifi[i].staticSubnet;
-        w[JsonKeys::STATIC_GATEWAY] = appSettings.wifi[i].staticGateway;
-        w[JsonKeys::STATIC_DNS1] = appSettings.wifi[i].staticDns1;
-        w[JsonKeys::STATIC_DNS2] = appSettings.wifi[i].staticDns2;
     }
 
     // audio
@@ -2810,71 +2782,6 @@ static String normalizeParamAlias(const String &param)
             return makeWifiKey(index, "password");
         }
     }
-    if (lower.startsWith("ip"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(2), index))
-        {
-            return makeWifiKey(index, "staticIp");
-        }
-    }
-    if (lower.startsWith("subnet"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(6), index))
-        {
-            return makeWifiKey(index, "staticSubnet");
-        }
-    }
-    if (lower.startsWith("mask"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(4), index))
-        {
-            return makeWifiKey(index, "staticSubnet");
-        }
-    }
-    if (lower.startsWith("gateway"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(7), index))
-        {
-            return makeWifiKey(index, "staticGateway");
-        }
-    }
-    if (lower.startsWith("gw"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(2), index))
-        {
-            return makeWifiKey(index, "staticGateway");
-        }
-    }
-    if (lower.startsWith("dns1"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(4), index))
-        {
-            return makeWifiKey(index, "staticDns1");
-        }
-    }
-    if (lower.startsWith("dns2"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(4), index))
-        {
-            return makeWifiKey(index, "staticDns2");
-        }
-    }
-    if (lower.startsWith("static"))
-    {
-        size_t index = 0;
-        if (parseIndexSuffix(lower.substring(6), index))
-        {
-            return makeWifiKey(index, "staticIpEnabled");
-        }
-    }
-
     return trimmed;
 }
 
@@ -3628,18 +3535,6 @@ String settings_getParam(const String &param)
             return String(appSettings.wifi[widx].password ? appSettings.wifi[widx].password : "");
         if (wfield == "connecttimeoutms")
             return String(appSettings.wifi[widx].connectTimeoutMs);
-        if (wfield == "staticip")
-            return String(appSettings.wifi[widx].staticIp);
-        if (wfield == "staticsubnet")
-            return String(appSettings.wifi[widx].staticSubnet);
-        if (wfield == "staticgateway")
-            return String(appSettings.wifi[widx].staticGateway);
-        if (wfield == "staticdns1")
-            return String(appSettings.wifi[widx].staticDns1);
-        if (wfield == "staticdns2")
-            return String(appSettings.wifi[widx].staticDns2);
-        if (wfield == "staticipenabled")
-            return String(appSettings.wifi[widx].staticIpEnabled ? "true" : "false");
     }
 
     if (lowerParam == "audio.samplerate")
@@ -3857,91 +3752,6 @@ bool settings_setParam(const String &param, const String &value)
             String key = String("wifi[") + widx + "].connectTimeoutMs";
             logSettingChange(key.c_str(), String(oldValue), String(newValue));
             appSettings.wifi[widx].connectTimeoutMs = newValue;
-            return settings_save();
-        }
-        if (wfield == "staticip")
-        {
-            String trimmedVal = value;
-            trimmedVal.trim();
-            String oldValue = String(appSettings.wifi[widx].staticIp);
-            if (oldValue == trimmedVal)
-            {
-                return true;
-            }
-            String key = String("wifi[") + widx + "].staticIp";
-            logSettingChange(key.c_str(), oldValue, trimmedVal);
-            copyToCharBuffer(appSettings.wifi[widx].staticIp, sizeof(appSettings.wifi[widx].staticIp), trimmedVal);
-            return settings_save();
-        }
-        if (wfield == "staticsubnet")
-        {
-            String trimmedVal = value;
-            trimmedVal.trim();
-            String oldValue = String(appSettings.wifi[widx].staticSubnet);
-            if (oldValue == trimmedVal)
-            {
-                return true;
-            }
-            String key = String("wifi[") + widx + "].staticSubnet";
-            logSettingChange(key.c_str(), oldValue, trimmedVal);
-            copyToCharBuffer(appSettings.wifi[widx].staticSubnet, sizeof(appSettings.wifi[widx].staticSubnet), trimmedVal);
-            return settings_save();
-        }
-        if (wfield == "staticgateway")
-        {
-            String trimmedVal = value;
-            trimmedVal.trim();
-            String oldValue = String(appSettings.wifi[widx].staticGateway);
-            if (oldValue == trimmedVal)
-            {
-                return true;
-            }
-            String key = String("wifi[") + widx + "].staticGateway";
-            logSettingChange(key.c_str(), oldValue, trimmedVal);
-            copyToCharBuffer(appSettings.wifi[widx].staticGateway, sizeof(appSettings.wifi[widx].staticGateway), trimmedVal);
-            return settings_save();
-        }
-        if (wfield == "staticdns1")
-        {
-            String trimmedVal = value;
-            trimmedVal.trim();
-            String oldValue = String(appSettings.wifi[widx].staticDns1);
-            if (oldValue == trimmedVal)
-            {
-                return true;
-            }
-            String key = String("wifi[") + widx + "].staticDns1";
-            logSettingChange(key.c_str(), oldValue, trimmedVal);
-            copyToCharBuffer(appSettings.wifi[widx].staticDns1, sizeof(appSettings.wifi[widx].staticDns1), trimmedVal);
-            return settings_save();
-        }
-        if (wfield == "staticdns2")
-        {
-            String trimmedVal = value;
-            trimmedVal.trim();
-            String oldValue = String(appSettings.wifi[widx].staticDns2);
-            if (oldValue == trimmedVal)
-            {
-                return true;
-            }
-            String key = String("wifi[") + widx + "].staticDns2";
-            logSettingChange(key.c_str(), oldValue, trimmedVal);
-            copyToCharBuffer(appSettings.wifi[widx].staticDns2, sizeof(appSettings.wifi[widx].staticDns2), trimmedVal);
-            return settings_save();
-        }
-        if (wfield == "staticipenabled")
-        {
-            String lowered = value;
-            lowered.toLowerCase();
-            bool newValue = (lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on");
-            bool oldValue = appSettings.wifi[widx].staticIpEnabled;
-            if (oldValue == newValue)
-            {
-                return true;
-            }
-            String key = String("wifi[") + widx + "].staticIpEnabled";
-            logSettingChange(key.c_str(), boolToString(oldValue), boolToString(newValue));
-            appSettings.wifi[widx].staticIpEnabled = newValue;
             return settings_save();
         }
     }

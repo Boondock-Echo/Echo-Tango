@@ -140,10 +140,6 @@ const SETTINGS_HELP = {
     // Network WiFi
     'net.wifiSsid': 'SSID is the WiFi network name this device will connect to. Enter the exact name as broadcast by your router. You can configure up to three networks; the device will try them in order until it connects. Leave unused entries blank.',
     'net.wifiPassword': 'Password is the WiFi key for the selected SSID. It must match your router’s security settings. For open networks leave this field empty. Keep this value secure; anyone with the password can join your network.',
-    'net.staticIpEnabled': 'Use Static IP forces the device to use a fixed IP address instead of DHCP. Enable this if you want the device to always appear at the same address. When enabled, fill in Static IP, Subnet Mask, and Gateway carefully.',
-    'net.staticIp': 'Static IP is the fixed address you want this device to use. It must be in the same subnet as your router and not conflict with other devices. Example: 192.168.1.100. Only used when “Use Static IP” is enabled.',
-    'net.subnet': 'Subnet Mask defines the network size, typically 255.255.255.0 for home networks. It must match your router’s configuration. Only used when “Use Static IP” is enabled.',
-    'net.gateway': 'Gateway is usually your router’s IP address, such as 192.168.1.1. It is required for internet access and cloud uploads when using a static IP. Only used when “Use Static IP” is enabled.',
 
     // SD card
     'sd.useSdCard': 'Enable SD Card turns on SD card support. When enabled, the device will attempt to mount and use an SD card for storage at boot. Disable this if you do not have a card installed or are troubleshooting SD-related issues.',
@@ -4618,17 +4614,12 @@ function renderNetworkConfig(data) {
     while (configs.length < 3) {
         configs.push({
             ssid: '',
-            password: '',
-            staticIp: '',
-            subnet: '',
-            gateway: '',
-            staticIpEnabled: false
+            password: ''
         });
     }
     
     // Only show the first 3 configs (in case API returns more)
     configs.slice(0, 3).forEach((config, index) => {
-        const staticIpEnabled = config.staticIpEnabled || false;
         const card = document.createElement('div');
         card.className = 'wifi-config-card';
         card.innerHTML = `
@@ -4644,39 +4635,9 @@ function renderNetworkConfig(data) {
                         <input type="password" class="form-control wifi-password" value="${config.password || ''}" data-index="${index}">
                     </div>
                 </div>
-                <div class="form-group">
-                    <label class="checkbox-label">
-                        <input type="checkbox" class="wifi-static-ip-enabled" ${staticIpEnabled ? 'checked' : ''} data-index="${index}">
-                        <span>Use Static IP</span>
-                    </label>
-                </div>
-                <div class="static-ip-fields" style="display: ${staticIpEnabled ? 'block' : 'none'};" data-index="${index}">
-                    <div class="form-group">
-                        <label>Static IP:</label>
-                        <input type="text" class="form-control wifi-static-ip" value="${config.staticIp || ''}" placeholder="192.168.1.100" data-index="${index}">
-                    </div>
-                    <div class="form-group">
-                        <label>Subnet Mask:</label>
-                        <input type="text" class="form-control wifi-subnet" value="${config.subnet || ''}" placeholder="255.255.255.0" data-index="${index}">
-                    </div>
-                    <div class="form-group">
-                        <label>Gateway:</label>
-                        <input type="text" class="form-control wifi-gateway" value="${config.gateway || ''}" placeholder="192.168.1.1" data-index="${index}">
-                    </div>
-                </div>
             </form>
         `;
         container.appendChild(card);
-    });
-    
-    document.querySelectorAll('.wifi-static-ip-enabled').forEach(checkbox => {
-        checkbox.addEventListener('change', function() {
-            const index = parseInt(this.getAttribute('data-index'));
-            const staticIpFields = document.querySelector(`.static-ip-fields[data-index="${index}"]`);
-            if (staticIpFields) {
-                staticIpFields.style.display = this.checked ? 'block' : 'none';
-            }
-        });
     });
     
     // After re-rendering, clear dirty so Save is disabled until user edits
@@ -4731,17 +4692,12 @@ async function loadNetworkConfig() {
         while (configs.length < 3) {
             configs.push({
                 ssid: '',
-                password: '',
-                staticIp: '',
-                subnet: '',
-                gateway: '',
-                staticIpEnabled: false
+                password: ''
             });
         }
         
         // Only show the first 3 configs (in case API returns more)
         configs.slice(0, 3).forEach((config, index) => {
-            const staticIpEnabled = config.staticIpEnabled || false;
             const card = document.createElement('div');
             card.className = 'wifi-config-card';
             card.innerHTML = `
@@ -4763,36 +4719,6 @@ async function loadNetworkConfig() {
                             <input type="password" class="form-control wifi-password" value="${config.password || ''}" data-index="${index}" autocomplete="current-password">
                         </div>
                     </div>
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" class="wifi-static-ip-enabled" ${staticIpEnabled ? 'checked' : ''} data-index="${index}">
-                            <span>Use Static IP</span>
-                            <span class="help-icon-inline" data-help-key="net.staticIpEnabled">🛈</span>
-                        </label>
-                    </div>
-                    <div class="static-ip-fields" style="display: ${staticIpEnabled ? 'block' : 'none'};" data-index="${index}">
-                        <div class="form-group">
-                            <label>
-                                Static IP
-                                <span class="help-icon" data-help-key="net.staticIp">🛈</span>
-                            </label>
-                            <input type="text" class="form-control wifi-static-ip" value="${config.staticIp || ''}" placeholder="192.168.1.100" data-index="${index}">
-                        </div>
-                        <div class="form-group">
-                            <label>
-                                Subnet Mask
-                                <span class="help-icon" data-help-key="net.subnet">🛈</span>
-                            </label>
-                            <input type="text" class="form-control wifi-subnet" value="${config.subnet || ''}" placeholder="255.255.255.0" data-index="${index}">
-                        </div>
-                        <div class="form-group">
-                            <label>
-                                Gateway
-                                <span class="help-icon" data-help-key="net.gateway">🛈</span>
-                            </label>
-                            <input type="text" class="form-control wifi-gateway" value="${config.gateway || ''}" placeholder="192.168.1.1" data-index="${index}">
-                        </div>
-                    </div>
                 </form>
             `;
             container.appendChild(card);
@@ -4805,17 +4731,6 @@ async function loadNetworkConfig() {
             });
         });
         
-        // Add static IP toggle listeners
-        document.querySelectorAll('.wifi-static-ip-enabled').forEach(checkbox => {
-            checkbox.addEventListener('change', function() {
-                const index = parseInt(this.getAttribute('data-index'));
-                const staticIpFields = document.querySelector(`.static-ip-fields[data-index="${index}"]`);
-                if (staticIpFields) {
-                    staticIpFields.style.display = this.checked ? 'block' : 'none';
-                }
-            });
-        });
-
         // Attach help handlers for dynamically created help icons
         initHelpIcons();
     } catch (error) {
@@ -4830,11 +4745,6 @@ async function saveWiFiConfig(index, skipConfirm) {
     if (!card) return false;
     const ssid = card.querySelector('.wifi-ssid').value;
     const password = card.querySelector('.wifi-password').value;
-    const staticIpEnabled = card.querySelector('.wifi-static-ip-enabled').checked;
-    const staticIp = staticIpEnabled ? card.querySelector('.wifi-static-ip').value : '';
-    const subnet = staticIpEnabled ? card.querySelector('.wifi-subnet').value : '';
-    const gateway = staticIpEnabled ? card.querySelector('.wifi-gateway').value : '';
-    
     try {
         const response = await fetch('/api/network/save', {
             method: 'POST',
@@ -4842,11 +4752,7 @@ async function saveWiFiConfig(index, skipConfirm) {
             body: JSON.stringify({
                 index: index,
                 ssid: ssid,
-                password: password,
-                staticIpEnabled: staticIpEnabled,
-                staticIp: staticIp,
-                subnet: subnet,
-                gateway: gateway
+                password: password
             })
         });
         const data = await response.json();
