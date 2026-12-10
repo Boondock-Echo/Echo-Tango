@@ -20,6 +20,8 @@
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
+#include <new>
 
 #include "boondock_server.h"
 #include "wifi_enterprise.h"
@@ -265,6 +267,7 @@ namespace
 		char eventMessage[kMaxEventMessageLength];
 		bool hasSettings;
 		char settingsJson[1024];
+		uint32_t sequence;
 #if defined(ECHO)
 		unsigned long enqueuedAtMs;
 		uint32_t eventCounter;
@@ -273,6 +276,102 @@ namespace
 	std::atomic<QueueHandle_t> eventQueue{nullptr};
 	std::atomic_flag eventQueueStarting = ATOMIC_FLAG_INIT;
 	StaticQueue_t eventQueueControl;
+	StaticSemaphore_t eventQueueMutexStorage;
+	SemaphoreHandle_t eventQueueMutex = nullptr;
+	uint32_t nextEventSequence = 0;
+
+	struct UploadEventBatch
+	{
+		std::unique_ptr<char[], decltype(&heap_caps_free)> json{nullptr, heap_caps_free};
+		size_t bytes = 0;
+		uint32_t firstSequence = 0;
+		uint32_t lastSequence = 0;
+	};
+
+	UploadEventBatch prepareUploadEvents(QueueHandle_t queue)
+	{
+		UploadEventBatch batch;
+		if (queue == nullptr || uxQueueMessagesWaiting(queue) == 0)
+			return batch;
+
+		// Copy a FIFO snapshot while producers are excluded. The originals stay
+		// in the queue until the entire multipart request has been written.
+		constexpr uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+		void *storage = heap_caps_malloc(kEventQueueSize * sizeof(EventQueueEntry), caps);
+		if (storage == nullptr)
+			return batch;
+		std::unique_ptr<EventQueueEntry[], decltype(&heap_caps_free)> snapshot(
+			new (storage) EventQueueEntry[kEventQueueSize], heap_caps_free);
+		xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
+		const size_t count = uxQueueMessagesWaiting(queue);
+		for (size_t i = 0; i < count; ++i)
+		{
+			xQueueReceive(queue, &snapshot[i], 0);
+			xQueueSend(queue, &snapshot[i], 0);
+		}
+		xSemaphoreGive(eventQueueMutex);
+		if (count == 0)
+			return batch;
+
+		// Reuse the JSON document for each entry and grow the wire buffer in PSRAM.
+		DynamicJsonDocument doc(4096);
+		DynamicJsonDocument message(3072);
+		if (doc.capacity() == 0 || message.capacity() == 0)
+			return batch;
+		size_t length = 1; // Space for the opening bracket.
+		size_t capacity = 0;
+		for (size_t i = 0; i < count; ++i)
+		{
+			const EventQueueEntry &entry = snapshot[i];
+			doc.clear();
+			JsonObject object = doc.to<JsonObject>();
+			object["event_type"] = entry.eventType;
+			if (!deserializeJson(message, entry.eventMessage) && message.is<JsonObject>())
+				object["event_data"] = message;
+			else
+				object.createNestedObject("event_data")["message"] = entry.eventMessage;
+			if (entry.hasSettings && !deserializeJson(message, entry.settingsJson) && message.is<JsonObject>())
+				object["event_data"]["settings"] = message;
+			if (doc.overflowed())
+				return UploadEventBatch{};
+
+			const size_t required = length + (i != 0) + measureJson(doc) + 2;
+			if (required > capacity)
+			{
+				capacity = std::max(required, capacity + capacity / 2);
+				char *oldJson = batch.json.release();
+				auto *json = static_cast<char *>(heap_caps_realloc(oldJson, capacity, caps));
+				batch.json.reset(json != nullptr ? json : oldJson);
+				if (json == nullptr)
+					return UploadEventBatch{};
+			}
+			if (i != 0)
+				batch.json[length++] = ',';
+			length += serializeJson(doc, batch.json.get() + length, capacity - length);
+		}
+		batch.json[0] = '[';
+		batch.json[length++] = ']';
+		batch.bytes = length;
+		batch.firstSequence = snapshot[0].sequence;
+		batch.lastSequence = snapshot[count - 1].sequence;
+		return batch;
+	}
+
+	void removeSentUploadEvents(QueueHandle_t queue, const UploadEventBatch &batch)
+	{
+		// Producers may have evicted older entries while the upload ran.
+		// Only remove entries in the transmitted sequence range, including wrap.
+		const uint32_t span = batch.lastSequence - batch.firstSequence;
+		EventQueueEntry entry;
+		xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
+		while (xQueuePeek(queue, &entry, 0) == pdTRUE &&
+			   entry.sequence - batch.firstSequence <= span)
+		{
+			xQueueReceive(queue, &entry, 0);
+		}
+		xSemaphoreGive(eventQueueMutex);
+	}
+
 
 	QueueHandle_t ensureEventQueue()
 	{
@@ -300,6 +399,8 @@ namespace
 			{
 				queue = xQueueCreate(kEventQueueSize, sizeof(EventQueueEntry));
 			}
+			if (queue != nullptr)
+				eventQueueMutex = xSemaphoreCreateMutexStatic(&eventQueueMutexStorage);
 			eventQueue.store(queue);
 		}
 		eventQueueStarting.clear();
@@ -1844,6 +1945,11 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 
 	String closing = lineBreak + "--" + boundary + "--" + lineBreak;
 
+	const QueueHandle_t queue = eventQueue.load();
+	UploadEventBatch eventBatch = prepareUploadEvents(queue);
+	const String eventsHeader = eventBatch.bytes == 0 ? String() : "--" + boundary + lineBreak +
+		"Content-Disposition: form-data; name=\"events\"" + lineBreak + lineBreak;
+
 	// Limit total time for all endpoint attempts to prevent watchdog timeout
 	const unsigned long uploadStartMs = millis();
 	const unsigned long bodyTimeoutMs = uploadBodyTimeoutMs(fileSize);
@@ -1918,10 +2024,12 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		WiFiClient *clientPtr = &g_networkSharedWiFiClient;
 		clientPtr->stop();
 
+		const bool attachEvents = eventBatch.bytes != 0 && !eventsHeader.isEmpty();
+		const size_t eventPartBytes = attachEvents ? eventsHeader.length() + eventBatch.bytes + lineBreak.length() : 0;
 		// Calculate content length for this endpoint
 		const size_t contentLength = macPart.length() + filenamePart.length() +
 				timestampPart.length() + (sendTags ? tagsPart.length() : 0) +
-				fileHeader.length() + closing.length() + fileSize;
+				eventPartBytes + fileHeader.length() + closing.length() + fileSize;
 
 		bool attemptSuccess = true;
 		String attemptError;
@@ -1975,7 +2083,10 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				!writePart(headers) ||
 				!writeAudioUploadBuffer(uploadFd, "\r\n", 2, bodySendStartMs, sendBudgetMs, writeDeadline) ||
 				!writePart(macPart) || !writePart(filenamePart) || !writePart(timestampPart) ||
-				(sendTags && !writePart(tagsPart)) || !writePart(fileHeader))
+				(sendTags && !writePart(tagsPart)) ||
+				(attachEvents && (!writePart(eventsHeader) ||
+					!writeAudioUploadBuffer(uploadFd, eventBatch.json.get(), eventBatch.bytes, bodySendStartMs, sendBudgetMs, writeDeadline) ||
+					!writePart(lineBreak))) || !writePart(fileHeader))
 			{
 				bodyFailReason = "tcp_header_write_failed";
 			}
@@ -2055,6 +2166,12 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 			}
 			else
 			{
+				if (attachEvents)
+				{
+					removeSentUploadEvents(queue, eventBatch);
+					eventBatch = UploadEventBatch{};
+				}
+
 				unsigned long responseStartMs = millis();
 				String response;
 				uint32_t responseLoopCount = 0;
@@ -3405,6 +3522,7 @@ void sendEvent(const String &type, const String &message, JsonObject *settings)
 	}
 
 	EventQueueEntry entry = {};
+	xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
 	if (uxQueueSpacesAvailable(queue) == 0 && xQueueReceive(queue, &entry, 0) == pdTRUE)
 	{
 #if defined(ECHO)
@@ -3412,7 +3530,7 @@ void sendEvent(const String &type, const String &message, JsonObject *settings)
 #endif
 		entry = {};
 	}
-
+	xSemaphoreGive(eventQueueMutex);
 	strncpy(entry.eventType, type.c_str(), sizeof(entry.eventType) - 1);
 	entry.eventType[sizeof(entry.eventType) - 1] = '\0';
 
@@ -3433,7 +3551,11 @@ void sendEvent(const String &type, const String &message, JsonObject *settings)
 		entry.settingsJson[0] = '\0';
 	}
 
-	if (xQueueSend(queue, &entry, 0) != pdTRUE)
+	xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
+	entry.sequence = nextEventSequence++;
+	const bool queued = xQueueSend(queue, &entry, 0) == pdTRUE;
+	xSemaphoreGive(eventQueueMutex);
+	if (!queued)
 	{
 #if defined(ECHO)
 		g_eventDroppedQueueFull.fetch_add(1, std::memory_order_relaxed);

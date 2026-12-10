@@ -37,7 +37,7 @@
 
 #define DEFAULT_API_PORT 7001
 
-#define DEFAULT_AUDIO_UPLOAD_PATH "/api/v2/audio/s3"
+#define DEFAULT_AUDIO_UPLOAD_PATH "/api/v2/audio/upload"
 #define DEFAULT_EVENT_PATH "/api/v1/events"
 #define DEFAULT_LOG_UPLOAD_PATH "/api/v1/upload/logs"
 #define DEFAULT_FIRMWARE_CHECK_PATH "/api/v1/firmware/check"
