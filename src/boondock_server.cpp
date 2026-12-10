@@ -2710,10 +2710,6 @@ static void handleMainNetworkConfig()
         const char* password = appSettings.wifi[i].password;
         config["ssid"] = ssid ? ssid : "";
         config["password"] = password ? password : "";
-        config["staticIp"] = appSettings.wifi[i].staticIp;
-        config["subnet"] = appSettings.wifi[i].staticSubnet;
-        config["gateway"] = appSettings.wifi[i].staticGateway;
-        config["staticIpEnabled"] = appSettings.wifi[i].staticIpEnabled;
     }
     
     String response;
@@ -2821,11 +2817,6 @@ static void handleMainNetworkSave()
     
     String ssid = doc["ssid"] | "";
     String password = doc["password"] | "";
-    bool staticIpEnabled = doc["staticIpEnabled"] | false;
-    String staticIp = doc["staticIp"] | "";
-    String subnet = doc["subnet"] | "";
-    String gateway = doc["gateway"] | "";
-    
     settings_clearDebounce();
     
     if (ssid.length() > 0)
@@ -2841,61 +2832,6 @@ static void handleMainNetworkSave()
     {
         apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to set password");
         return;
-    }
-    
-    // Set static IP enabled flag
-    String staticIpEnabledStr = staticIpEnabled ? "true" : "false";
-    if (!settings_setParam("wifi[" + String(index) + "].staticIpEnabled", staticIpEnabledStr.c_str()))
-    {
-        apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to set static IP enabled");
-        return;
-    }
-    
-    // Set or clear static IP fields based on enabled state
-    if (staticIpEnabled && staticIp.length() > 0)
-    {
-        if (!settings_setParam("wifi[" + String(index) + "].staticIp", staticIp.c_str()))
-        {
-            apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to set static IP");
-            return;
-        }
-        
-        if (subnet.length() > 0)
-        {
-            if (!settings_setParam("wifi[" + String(index) + "].staticSubnet", subnet.c_str()))
-            {
-                apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to set subnet");
-                return;
-            }
-        }
-        
-        if (gateway.length() > 0)
-        {
-            if (!settings_setParam("wifi[" + String(index) + "].staticGateway", gateway.c_str()))
-            {
-                apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to set gateway");
-                return;
-            }
-        }
-    }
-    else
-    {
-        // Clear static IP fields when disabled
-        if (!settings_setParam("wifi[" + String(index) + "].staticIp", ""))
-        {
-            apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to clear static IP");
-            return;
-        }
-        if (!settings_setParam("wifi[" + String(index) + "].staticSubnet", ""))
-        {
-            apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to clear subnet");
-            return;
-        }
-        if (!settings_setParam("wifi[" + String(index) + "].staticGateway", ""))
-        {
-            apiError(mainWebServer, 500, API_ERR_INTERNAL, "failed to clear gateway");
-            return;
-        }
     }
     
     if (!settings_save())
@@ -3066,13 +3002,6 @@ static void handleMainAdvancedSetDefault()
         preservedWifi[i].ssid = appSettings.wifi[i].ssid ? strdup(appSettings.wifi[i].ssid) : nullptr;
         preservedWifi[i].password = appSettings.wifi[i].password ? strdup(appSettings.wifi[i].password) : nullptr;
         preservedWifi[i].connectTimeoutMs = appSettings.wifi[i].connectTimeoutMs;
-        preservedWifi[i].staticIpEnabled = appSettings.wifi[i].staticIpEnabled;
-        strncpy(preservedWifi[i].staticIp, appSettings.wifi[i].staticIp, sizeof(preservedWifi[i].staticIp) - 1);
-        preservedWifi[i].staticIp[sizeof(preservedWifi[i].staticIp) - 1] = '\0';
-        strncpy(preservedWifi[i].staticSubnet, appSettings.wifi[i].staticSubnet, sizeof(preservedWifi[i].staticSubnet) - 1);
-        preservedWifi[i].staticSubnet[sizeof(preservedWifi[i].staticSubnet) - 1] = '\0';
-        strncpy(preservedWifi[i].staticGateway, appSettings.wifi[i].staticGateway, sizeof(preservedWifi[i].staticGateway) - 1);
-        preservedWifi[i].staticGateway[sizeof(preservedWifi[i].staticGateway) - 1] = '\0';
     }
     
     // Get current settings JSON to preserve structure
@@ -3198,10 +3127,6 @@ static void handleMainAdvancedSetDefault()
                 w["pw"] = preservedWifi[i].password;
             }
             w["ctm"] = preservedWifi[i].connectTimeoutMs;
-            w["sie"] = preservedWifi[i].staticIpEnabled;
-            w["sip"] = preservedWifi[i].staticIp;
-            w["ssn"] = preservedWifi[i].staticSubnet;
-            w["sgt"] = preservedWifi[i].staticGateway;
         }
     }
     

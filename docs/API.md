@@ -241,12 +241,6 @@ All parameter names are case-insensitive.
 | `wifi[N].ssid` | string | Network name |
 | `wifi[N].password` | string | Network password |
 | `wifi[N].connectTimeoutMs` | int | Connection timeout |
-| `wifi[N].staticIpEnabled` | bool | Use static IP |
-| `wifi[N].staticIp` | string | Static IP address |
-| `wifi[N].staticSubnet` | string | Subnet mask |
-| `wifi[N].staticGateway` | string | Gateway address |
-| `wifi[N].staticDns1` | string | Primary DNS |
-| `wifi[N].staticDns2` | string | Secondary DNS |
 
 ### SD Card
 
@@ -292,12 +286,6 @@ These short aliases resolve to their full parameter names:
 | `hostN` | `upload.apiHosts[N]` |
 | `ssidN` | `wifi[N].ssid` |
 | `passN` / `pwdN` | `wifi[N].password` |
-| `ipN` | `wifi[N].staticIp` |
-| `subnetN` / `maskN` | `wifi[N].staticSubnet` |
-| `gatewayN` / `gwN` | `wifi[N].staticGateway` |
-| `dns1N` | `wifi[N].staticDns1` |
-| `dns2N` | `wifi[N].staticDns2` |
-| `staticN` | `wifi[N].staticIpEnabled` |
 
 ---
 

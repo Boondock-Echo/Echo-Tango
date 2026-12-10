@@ -26,12 +26,6 @@ struct WiFiSettings {
     const char *ssid;
     const char *password;
     unsigned long connectTimeoutMs;
-    bool staticIpEnabled;
-    char staticIp[16];
-    char staticSubnet[16];
-    char staticGateway[16];
-    char staticDns1[16];
-    char staticDns2[16];
 };
 
 struct AudioSettings {

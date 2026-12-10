@@ -428,11 +428,9 @@ void networkTask(void *pvParameters)
         network_serviceCloudPath();
         if (!g_networkTaskShutdownRequested)
         {
-            network_drainEvents();
-        }
-        if (!g_networkTaskShutdownRequested)
-        {
-            handleUploadOne();
+            const bool handledUpload = handleUploadOne();
+            if (!g_networkTaskShutdownRequested && !handledUpload)
+                network_drainEvents();
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }

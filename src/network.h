@@ -23,6 +23,7 @@ struct UploadRequest
 	uint8_t* psramData = nullptr; // Pointer to PSRAM buffer containing WAV file data
 };
 
+void network_prepare(); // Initialize networking without waiting for a Wi-Fi connection.
 void network_begin();
 void network_loop();
 void network_serviceCloudPath(); // Run automatic recovery between NetworkTask transfers.
@@ -81,10 +82,8 @@ void network_resetCircuitBreaker(size_t endpointIndex); // Reset circuit breaker
 uint32_t network_calculateAdaptiveBackoff(size_t endpointIndex, uint32_t baseBackoffMs); // Calculate adaptive backoff based on network quality
 
 void network_drainEvents();
-void network_drainEventsUntilMillis(unsigned long deadlineMs);
 
 #if defined(ECHO)
-void network_pumpEventsOnce();
 void network_echoGetEventDropStats(unsigned long *droppedTooOld, unsigned long *droppedNoTime,
 								   unsigned long *droppedQueueFull);
 #endif

@@ -167,7 +167,7 @@ Every event is sent as a JSON body with:
 | `message` | string | `"General Configuration"` |
 | `config` | object | General config (see below). |
 
-**config object (general):** includes `tm`, `ty`, `fw`, `ss`, `sie`, `rte`, `usc`, `oh`, `wtp`, `mc`, `si`.
+**config object (general):** includes `tm`, `ty`, `fw`, `ss`, `rte`, `usc`, `oh`, `wtp`, `mc`, `si`.
 
 **Example:**
 ```json
@@ -181,7 +181,6 @@ Every event is sent as a JSON body with:
       "ty": "config",
       "fw": "ECHO-2026-03-10",
       "ss": "MyWiFi",
-      "sie": false,
       "rte": true,
       "usc": true,
       "oh": -8,

@@ -489,13 +489,7 @@ response body in **Settings Download**.
     {
       "ss":  "MyWiFiNetwork",
       "pw":  "mypassword",
-      "ctm": 10000,
-      "sie": false,
-      "sip": "",
-      "ssn": "",
-      "sgt": "",
-      "sd1": "",
-      "sd2": ""
+      "ctm": 10000
     }
   ],
 
@@ -574,12 +568,6 @@ response body in **Settings Download**.
 | `ss` | ssid | string | Network name |
 | `pw` | password | string | Network password |
 | `ctm` | connectTimeoutMs | int | Connection timeout in ms |
-| `sie` | staticIpEnabled | bool | Use static IP |
-| `sip` | staticIp | string | Static IP address |
-| `ssn` | staticSubnet | string | Subnet mask |
-| `sgt` | staticGateway | string | Gateway address |
-| `sd1` | staticDns1 | string | Primary DNS |
-| `sd2` | staticDns2 | string | Secondary DNS |
 
 #### `a` — Audio
 

@@ -367,7 +367,6 @@ void sendConfigMessage(bool mutexAlreadyHeld)
         generalDoc["ss"] = "";
     }
     
-    generalDoc["sie"] = appSettings.wifi[0].staticIpEnabled;
     generalDoc["rte"] = appSettings.rtc.enabled;
     generalDoc["usc"] = appSettings.sdCard.useSdCard;
     generalDoc["oh"] = appSettings.timezone.offsetHours;
@@ -949,7 +948,7 @@ void setup()
     if (hasWiFiCredentials)
     {
         logDebugf("[Startup] Initializing network...");
-        //network_begin();
+        network_prepare();
 #if defined(ECHO)
         mqtt_task_begin();
 #endif
@@ -1066,7 +1065,7 @@ void setup()
         health_initTaskHealth(g_healthMetrics.webServerTaskHealth, "WebServer", webServerTaskHandle, 8192);
     }
 
-    // Device ready: print JSON status after every startup process is complete
+    // Report local readiness before waiting for a saved Wi-Fi network.
     {
         const bool storageOk = ensureStorage();
         const bool sdReady = storageOk && isStorageModeSdCard();
@@ -1091,6 +1090,11 @@ void setup()
 #if defined(ECHO)
     echoLed_notifyDeviceReady();
 #endif
+
+    if (hasWiFiCredentials && network_hasAnyWiFiCredentials())
+    {
+        connectToWiFi();
+    }
 }
 
 bool system_isUploading()

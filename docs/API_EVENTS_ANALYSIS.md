@@ -102,7 +102,6 @@ All events follow this JSON structure:
     "ty": "config",
     "fw": "<firmware_version>",
     "ss": "<wifi_ssid>",
-    "sie": <static_ip_enabled>,
     "rte": <rtc_enabled>,
     "usc": <use_sd_card>,
     "oh": <timezone_offset_hours>,
