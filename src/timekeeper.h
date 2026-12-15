@@ -27,11 +27,6 @@ public:
     // Other builds keep hasRtc() false.
     void refreshExternalRtc();
     
-    // Get boot time tracking for millis-based time calculation
-    unsigned long getBootTimeMs() const;
-    time_t getBootTimeEpoch() const;
-    bool hasBootTime() const;
-
     // Time synchronization robustness features
     bool validateTimeBeforeCriticalOperation() const;
     struct TimeSyncMetrics {
@@ -60,16 +55,10 @@ private:
     bool setSystemAndRtcTime(time_t epochSeconds, long microseconds);
     bool setSystemTime(time_t epochSeconds, long microseconds);
     bool shouldResyncRtc(time_t targetEpochSeconds);
-    void recordBootTime();
 
     bool rtcAvailable = false;
     unsigned long lastPeriodicNtpMs = 0;
     unsigned long lastNtpAttemptMs = 0;
-    
-    // Boot time tracking for millis-based time calculation
-    unsigned long bootTimeMs = 0;  // millis() value at boot
-    time_t bootTimeEpoch = 0;       // Real time epoch at boot (0 if not synced yet)
-    bool bootTimeRecorded = false;
     
     // Time synchronization monitoring
     TimeSyncMetrics metrics;

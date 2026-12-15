@@ -1,4 +1,6 @@
 #include "common.h"
+#include <esp_timer.h>
+#include <atomic>
 #include <ArduinoJson.h>
 #include <cstring>
 #include <cstdio>
@@ -532,9 +534,9 @@ String analyzeServerResponse(const String &response)
     return "Unknown error uploading audio to server";
 }
 
-String formatIsoTimestamp(time_t epochSeconds, unsigned long recordedAtMs)
+String formatIsoTimestamp(time_t epochSeconds, uint64_t recordedAtMs)
 {
-    if (epochSeconds > 0)
+    if (isEpochValid(epochSeconds))
     {
         struct tm timeinfo = {};
 #if defined(ESP32)
@@ -554,7 +556,7 @@ String formatIsoTimestamp(time_t epochSeconds, unsigned long recordedAtMs)
     }
 
     char fallback[32];
-    std::snprintf(fallback, sizeof(fallback), "ms-%lu", recordedAtMs);
+    std::snprintf(fallback, sizeof(fallback), "ms-%llu", (unsigned long long)recordedAtMs);
     return String(fallback);
 }
 
@@ -658,196 +660,60 @@ size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int
     return framesToCopy;
 }
 
-String createRecordingPath()
+uint64_t recordingUptimeMs()
 {
-    time_t now;
-    time(&now);
-
-    if (!isEpochValid(now))
-    {
-        // Fallback for unsynchronized clock - use millis-based naming
-        // This will be renamed later when time syncs
-        const unsigned long timestamp = millis();
-        return "/queue/unsynced_" + String(timestamp) + ".wav";
-    }
-
-    struct tm timeinfo;
-    gmtime_r(&now, &timeinfo);
-    char buffer[64];
-    strftime(buffer, sizeof(buffer), "/queue/%Y-%m-%d-%H-%M-%S.wav", &timeinfo);
-    return String(buffer);
+    return esp_timer_get_time() / 1000ULL;
 }
 
-time_t calculateEpochFromMillis(unsigned long recordedAtMs)
+// Only use uptime captured during this boot. Sample UTC and monotonic time
+// together so a late first sync does not shift every recording by the sync delay.
+time_t calculateEpochFromMillis(uint64_t recordedAtMs)
 {
-    // Calculate epoch time from millis() value using boot time tracking
-    if (!timeKeeper().hasBootTime())
-    {
-        return 0; // Boot time not recorded yet
-    }
-    
-    const unsigned long bootTimeMs = timeKeeper().getBootTimeMs();
-    const time_t bootTimeEpoch = timeKeeper().getBootTimeEpoch();
-    
-    // If boot time epoch is not set yet, we can't calculate real time
-    if (bootTimeEpoch == 0)
+    timeval utc = {};
+    gettimeofday(&utc, nullptr);
+    const uint64_t nowMs = recordingUptimeMs();
+    if (!isEpochValid(utc.tv_sec) || recordedAtMs > nowMs)
     {
         return 0;
     }
-    
-    // Calculate: realTime = bootTimeEpoch + (recordedAtMs - bootTimeMs) / 1000
-    // Handle potential overflow by using int64_t
-    const int64_t msSinceBoot = static_cast<int64_t>(recordedAtMs) - static_cast<int64_t>(bootTimeMs);
-    const int64_t secondsSinceBoot = msSinceBoot / 1000LL;
-    const time_t calculatedEpoch = static_cast<time_t>(static_cast<int64_t>(bootTimeEpoch) + secondsSinceBoot);
-    
-    return isEpochValid(calculatedEpoch) ? calculatedEpoch : 0;
+    const uint64_t utcMs = uint64_t(utc.tv_sec) * 1000 + utc.tv_usec / 1000;
+    const uint64_t ageMs = nowMs - recordedAtMs;
+    if (ageMs > utcMs)
+    {
+        return 0;
+    }
+    const time_t start = (utcMs - ageMs) / 1000;
+    return isEpochValid(start) ? start : 0;
 }
 
-bool renameRecordingFile(const String &oldPath, time_t correctedEpoch, unsigned long recordedAtMs)
+// One UTC naming rule for both storage modes. Until sync the existing
+// uptime-based basename remains recoverable on SD across a power loss.
+String recordingBasename(time_t epoch, uint64_t startMs, bool suffix)
 {
-    if (!isEpochValid(correctedEpoch))
+    char stem[24];
+    struct tm utc = {};
+    if (!isEpochValid(epoch) || !gmtime_r(&epoch, &utc) ||
+        !strftime(stem, sizeof(stem), "%Y-%m-%d-%H-%M-%S", &utc))
     {
-        return false;
+        strcpy(stem, "1970-01-01-00-00-00");
+        suffix = true;
     }
-    
-    // Only rename files in SD card mode
-    if (!isStorageModeSdCard() || !isRecordingModeSdCard())
+    if (!suffix)
     {
-        return false;
+        return String(stem) + ".wav";
     }
-    
-    if (!sd_bus::exists(oldPath))
-    {
-        return false;
-    }
-    
-    // Create new path with corrected timestamp
-    struct tm timeinfo;
-    gmtime_r(&correctedEpoch, &timeinfo);
-    
-    // Determine if file is in /queue or /inbox
-    String baseDir = "/queue";
-    if (oldPath.startsWith("/inbox"))
-    {
-        baseDir = "/inbox";
-        // Create dated subdirectory
-        char dirPath[64];
-        strftime(dirPath, sizeof(dirPath), "/inbox/%Y/%m/%d", &timeinfo);
-        baseDir = String(dirPath);
-        
-        // Ensure directory exists
-        auto ensureDirectoryRecursive = [&](const char *path) -> bool
-        {
-            String p = String(path);
-            if (p.startsWith("/"))
-            {
-                p = p.substring(1);
-            }
-            
-            String accum = String("");
-            int start = 0;
-            while (start < static_cast<int>(p.length()))
-            {
-                int slash = p.indexOf('/', start);
-                String part;
-                if (slash == -1)
-                {
-                    part = p.substring(start);
-                    start = p.length();
-                }
-                else
-                {
-                    part = p.substring(start, slash);
-                    start = slash + 1;
-                }
-                
-                if (part.length() == 0)
-                {
-                    continue;
-                }
-                
-                accum += "/" + part;
-                if (!sd_bus::exists(accum))
-                {
-                    if (!sd_bus::mkdir(accum))
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        };
-        
-        if (!sd_bus::exists(baseDir))
-        {
-            if (!ensureDirectoryRecursive(baseDir.c_str()))
-            {
-                return false;
-            }
-        }
-    }
-    
-    // Create new filename with corrected timestamp
-    char timePart[32];
-    strftime(timePart, sizeof(timePart), "%Y-%m-%d-%H-%M-%S.wav", &timeinfo);
-    String newPath = baseDir + "/" + String(timePart);
-    
-    // If file already exists with correct name, don't rename
-    if (newPath == oldPath)
-    {
-        return true;
-    }
-    
-    // Handle name collision (unlikely but possible)
-    int counter = 1;
-    String finalNewPath = newPath;
-    while (sd_bus::exists(finalNewPath))
-    {
-        char counterPart[16];
-        std::snprintf(counterPart, sizeof(counterPart), "-%d", counter);
-        int lastDot = finalNewPath.lastIndexOf('.');
-        if (lastDot > 0)
-        {
-            finalNewPath = finalNewPath.substring(0, lastDot) + String(counterPart) + finalNewPath.substring(lastDot);
-        }
-        else
-        {
-            finalNewPath = newPath + String(counterPart);
-        }
-        counter++;
-        if (counter > 100) // Safety limit
-        {
-            return false;
-        }
-    }
-    
-    // Rename the file
-    logDebugf("[Storage] Renaming recording file: %s -> %s", oldPath.c_str(), finalNewPath.c_str());
-    if (sd_bus::rename(oldPath, finalNewPath))
-    {
-        logDebugf("[Storage] File renamed successfully: %s", finalNewPath.c_str());
-        // Also rename .uploaded marker if it exists
-        String oldMarker = oldPath + ".uploaded";
-        if (sd_bus::exists(oldMarker))
-        {
-            String newMarker = finalNewPath + ".uploaded";
-            logDebugf("[Storage] Renaming .uploaded marker: %s -> %s", oldMarker.c_str(), newMarker.c_str());
-            if (sd_bus::rename(oldMarker, newMarker))
-            {
-                logDebugf("[Storage] Marker renamed successfully: %s", newMarker.c_str());
-            }
-            else
-            {
-                logDebugf("[Storage] Failed to rename marker: %s", newMarker.c_str());
-            }
-        }
-        
-        return true;
-    }
-    
-    logDebugf("[Storage] Failed to rename file: %s -> %s", oldPath.c_str(), finalNewPath.c_str());
-    return false;
+    char name[48];
+    snprintf(name, sizeof(name), "%s_%llu.wav", stem, (unsigned long long)startMs);
+    return String(name);
+}
+
+String pendingRecordingPath(const String &basename)
+{
+    char path[96];
+    const char *name = basename.c_str();
+    if (basename.length() < 19) return String();
+    snprintf(path, sizeof(path), "/pending/%.4s/%.2s/%.2s/%s", name, name + 5, name + 8, name);
+    return String(path);
 }
 
 // Storage health metrics (file scope for access from other files)
@@ -2575,9 +2441,17 @@ bool inbox_parseWavBasenameUtcEpoch(const String &basename, time_t &outUtc)
         return false;
     }
     String base = basename.substring(0, basename.length() - 4);
-    if (base.length() != 19)
+    // A timestamp may have a numeric collision suffix. The fallback
+    // date is never valid UTC, including files left by earlier boots.
+    if (base.length() < 19 || base.startsWith("1970-")) return false;
+    if (base.length() > 19)
     {
-        return false;
+        if (base.charAt(19) != '_' || base.length() == 20) return false;
+        for (size_t i = 20; i < base.length(); ++i)
+        {
+            const char c = base.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
     }
     if (base.charAt(4) != '-' || base.charAt(7) != '-' || base.charAt(10) != '-' || base.charAt(13) != '-' ||
         base.charAt(16) != '-')
@@ -2676,9 +2550,12 @@ static bool recordings_summaryPathForInboxWav(const String &inboxWavPath, char *
     return true;
 }
 
+// Byte offset into the fallback catalog. Never walk previous boots' records.
+static std::atomic<uint32_t> firstUnsyncedSummary{UINT32_MAX};
+
 bool recordings_appendSummaryLine(const RecordingsSummaryLine &line)
 {
-    if (!isStorageModeSdCard() || !isRecordingModeSdCard() || line.inboxPath.isEmpty())
+    if (!isStorageModeSdCard() || line.inboxPath.isEmpty())
     {
         return false;
     }
@@ -2725,10 +2602,64 @@ bool recordings_appendSummaryLine(const RecordingsSummaryLine &line)
         logErrorf("[Recordings] Failed to open summary for append: %s\n", summaryPath);
         return false;
     }
-    serializeJson(doc, f);
-    f.println();
+    const size_t expected = measureJson(doc);
+    const size_t written = serializeJson(doc, f);
+    const size_t lineBreak = f.println();
+    const bool ok = written == expected && lineBreak == 2;
+    if (ok && line.pendingPath.startsWith("/pending/1970/") && firstUnsyncedSummary == UINT32_MAX)
+    {
+        f.flush();
+        const size_t end = f.size();
+        if (end >= written + lineBreak) firstUnsyncedSummary = end - written - lineBreak;
+    }
     f.close();
-    return true;
+    return ok;
+}
+
+// Only NetworkTask migrates completed files. Keep JSONL offsets stable by
+// blanking the old row after the replacement was successfully appended.
+void recordings_correctSummary(const String &source, const String &destination)
+{
+    const uint32_t first = firstUnsyncedSummary;
+    if (first == UINT32_MAX) return;
+    auto file = sd_bus::open("/recordings/1970/01/01/summary.json", "r+");
+    if (!file || !file.seek(first)) return;
+
+    static uint32_t cursor = 0;
+    uint32_t offset = cursor > first ? cursor : first;
+    const size_t limit = file.size();
+    char row[768];
+    while (offset < limit && file.seek(offset))
+    {
+        const size_t n = file.read(reinterpret_cast<uint8_t *>(row), sizeof(row));
+        if (n == 0 || n > sizeof(row)) break;
+        char *end = static_cast<char *>(memchr(row, '\n', n));
+        if (!end) break;
+        *end = 0;
+        const size_t length = end - row;
+        if (strstr(row, source.c_str()))
+        {
+            StaticJsonDocument<1024> doc;
+            if (deserializeJson(doc, row) || source != doc["pendingPath"].as<String>()) break;
+            RecordingsSummaryLine corrected;
+            corrected.pendingPath = destination;
+            if (!pendingWavToPredictedInboxPath(destination, corrected.inboxPath)) break;
+            corrected.durationMs = doc["durationMs"] | 0U;
+            corrected.endReason = doc["endReason"].as<String>();
+            corrected.peakDb = doc["peakDb"] | -120.0f;
+            corrected.sizeBytes = doc["sizeBytes"] | 0ULL;
+            corrected.sampleRate = doc["sampleRate"] | 0U;
+            if (!recordings_appendSummaryLine(corrected) || !file.seek(offset)) break;
+            memset(row, ' ', length);
+            if (file.write(reinterpret_cast<uint8_t *>(row), length) != length) break;
+            if (offset == cursor || (!cursor && offset == first)) cursor = offset + length + 1;
+            file.close();
+            return;
+        }
+        offset += length + 1;
+    }
+    file.close();
+    logWarnf("[Clock] Could not update recording catalog for %s", source.c_str());
 }
 
 void recordings_deleteSummaryForDay(int year, int month, int day)

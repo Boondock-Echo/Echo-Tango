@@ -47,6 +47,8 @@ void networkHandler_requestShutdown()
 
 bool handleUploadOne()
 {
+    // Process local clock corrections even while offline or awaiting an API token.
+    uploadQueue_correctClock();
     static unsigned long taskStartMs = millis();
     static bool startupDelayComplete = false;
 
@@ -116,23 +118,14 @@ bool handleUploadOne()
     // =========================================================
     // PSRAM MODE
     // =========================================================
-    const bool shouldDrainPsramQueue =
-        isStorageModePsram() || psramQueue_getPendingCount() > 0;
-
-    if (shouldDrainPsramQueue)
+    PsramQueueEntry *entry = psramQueue_getNextEntry();
+    if (entry != nullptr)
     {
-        PsramQueueEntry *entry = psramQueue_getNextEntry();
-        if (entry == nullptr)
-        {
-            logDebugf("[UploadTask] skip reason=psram_queue_empty");
-            return false;
-        }
-
         s_uploadBusy = true;
 
         UploadRequest request = {};
-        snprintf(request.path, kMaxUploadPathLength, "PSRAM_%lu",
-                 static_cast<unsigned long>(entry->recordedAtEpoch));
+        const String name = recordingBasename(entry->recordedAtEpoch, entry->recordedAtMs, entry->suffix);
+        name.toCharArray(request.path, sizeof(request.path));
 
         request.fileSize = entry->dataSize;
         request.sizeBytes = entry->dataSize > sizeof(WaveHeader)
@@ -140,7 +133,6 @@ bool handleUploadOne()
                                 : entry->dataSize;
 
         request.recordedAtEpoch = entry->recordedAtEpoch;
-        request.recordedAtMs = entry->recordedAtMs;
         request.durationMs = entry->durationMs;
         request.peakDb = entry->peakDb;
         request.isPsramMode = true;
@@ -316,29 +308,12 @@ bool handleUploadOne()
     size_t fileSize = audioFile.size();
     audioFile.close();
 
-    time_t recordedAtEpoch = 0;
-    int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
-    unsigned long sfx = 0;
-    const char *base = strrchr(filePath.c_str(), '/');
-    const char *namePtr = base ? base + 1 : filePath.c_str();
-    if (std::sscanf(namePtr, "%d-%d-%d-%d-%d-%d_%lu.wav", &y, &mo, &d, &hh, &mm, &ss, &sfx) == 7)
-    {
-        char isoBuf[32];
-        std::snprintf(isoBuf, sizeof(isoBuf), "%04d-%02d-%02dT%02d:%02d:%02dZ", y, mo, d, hh, mm, ss);
-        long micro = 0;
-        parseIsoTimestampToEpoch(String(isoBuf), recordedAtEpoch, micro);
-    }
-    else if (std::sscanf(namePtr, "%d-%d-%d-%d-%d-%d.wav", &y, &mo, &d, &hh, &mm, &ss) == 6)
-    {
-        char isoBuf[32];
-        std::snprintf(isoBuf, sizeof(isoBuf), "%04d-%02d-%02dT%02d:%02d:%02dZ", y, mo, d, hh, mm, ss);
-        long micro = 0;
-        parseIsoTimestampToEpoch(String(isoBuf), recordedAtEpoch, micro);
-    }
-
     UploadRequest request = {};
-    request.recordedAtEpoch = recordedAtEpoch;
-    request.recordedAtMs = 0;
+    time_t epoch = 0;
+    if (inbox_parseWavBasenameUtcEpoch(filePath.substring(filePath.lastIndexOf('/') + 1), epoch))
+    {
+        request.recordedAtEpoch = epoch;
+    }
     request.attempts = 0;
     filePath.toCharArray(request.path, kMaxUploadPathLength);
     request.fileSize = fileSize;

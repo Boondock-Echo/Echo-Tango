@@ -13,7 +13,6 @@ struct UploadRequest
 	float peakDb = -120.0f;
 	size_t sizeBytes = 0;
 	size_t fileSize = 0;
-	unsigned long recordedAtMs = 0;
 	time_t recordedAtEpoch = 0;
 	char endReason[32] = {0};
 	uint8_t attempts = 0;

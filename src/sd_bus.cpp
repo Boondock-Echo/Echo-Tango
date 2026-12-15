@@ -1,5 +1,6 @@
 #include "sd_bus.h"
 
+#include <cerrno>
 #include <cstring>
 #include <esp_attr.h>
 #include <esp_task_wdt.h>
@@ -270,6 +271,38 @@ namespace sd_bus
             return 0;
         }
         return file_.read(buf, size);
+    }
+
+    ReadResult SdFile::readAt(uint32_t offset, uint8_t *buf, size_t size,
+                              uint32_t lockTimeoutMs, const char *reopenPath)
+    {
+        Guard guard(lockTimeoutMs);
+        if (!guard.locked())
+            return {ReadStatus::LockTimeout, 0, 0};
+        if (reopenPath != nullptr)
+        {
+            // A fresh file handle clears any latched filesystem error.
+            file_.close();
+            errno = 0;
+            file_ = SD_MMC.open(reopenPath, FILE_READ);
+            if (!file_)
+                return {ReadStatus::OpenFailed, 0, errno};
+        }
+        if (!file_)
+            return {ReadStatus::InvalidFile, 0, 0};
+
+        if (file_.position() != offset)
+        {
+            errno = 0;
+            if (!file_.seek(offset))
+                return {ReadStatus::SeekFailed, 0, errno};
+        }
+
+        errno = 0;
+        const size_t bytes = file_.read(buf, size);
+        if (bytes == 0)
+            return {ReadStatus::NoData, 0, errno};
+        return {ReadStatus::Ok, bytes, 0};
     }
 
     bool SdFile::seek(uint32_t pos)

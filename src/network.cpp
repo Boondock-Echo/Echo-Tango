@@ -9,6 +9,8 @@
 #include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 #include <lwip/sockets.h>
+#include <lwip/dns.h>
+#include <lwip/tcpip.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <ArduinoJson.h>
@@ -556,17 +558,105 @@ namespace
 		vTaskDelay(pdMS_TO_TICKS(backoffMs > 0 ? backoffMs : 1));
 	}
 
+	// WiFi.hostByName() has its own long wait. Submit to lwIP's TCP/IP task
+	// instead. A late callback only has a ticket, never a caller's stack address.
+	struct ApiLookup
+	{
+		uintptr_t ticket = 0;
+		char host[kMaxApiHostLength + 1];
+		uint32_t address = 0;
+		bool done = false;
+	};
+	ApiLookup apiLookups[DNS_TABLE_SIZE];
+	portMUX_TYPE lookupLock = portMUX_INITIALIZER_UNLOCKED;
+	uintptr_t nextLookupTicket = 0;
+
+	void finishApiLookup(const char *, const ip_addr_t *result, void *arg)
+	{
+		portENTER_CRITICAL(&lookupLock);
+		for (auto &lookup : apiLookups)
+		{
+			if (lookup.ticket != reinterpret_cast<uintptr_t>(arg)) continue;
+			lookup.address = result && IP_IS_V4(result) ? ip4_addr_get_u32(ip_2_ip4(result)) : 0;
+			lookup.done = true;
+			break;
+		}
+		portEXIT_CRITICAL(&lookupLock);
+	}
+
+	void startApiLookup(void *arg)
+	{
+		char name[kMaxApiHostLength + 1] = {};
+		portENTER_CRITICAL(&lookupLock);
+		for (const auto &lookup : apiLookups)
+		{
+			if (lookup.ticket != reinterpret_cast<uintptr_t>(arg)) continue;
+			memcpy(name, lookup.host, sizeof(name));
+			break;
+		}
+		portEXIT_CRITICAL(&lookupLock);
+		if (!name[0]) return; // The caller already timed out.
+
+		ip_addr_t ip = {};
+		const err_t rc = dns_gethostbyname_addrtype(name, &ip, finishApiLookup, arg, LWIP_DNS_ADDRTYPE_IPV4);
+		if (rc != ERR_INPROGRESS)
+			finishApiLookup(name, rc == ERR_OK ? &ip : nullptr, arg);
+	}
+
+	int resolveApiHost(const char *host, IPAddress &address, uint32_t started, uint32_t timeoutMs)
+	{
+		if (!host || !*host || strlen(host) > kMaxApiHostLength) return EINVAL;
+		if (address.fromString(host)) return uint32_t(address) ? 0 : EHOSTUNREACH;
+
+		ApiLookup *request = nullptr;
+		portENTER_CRITICAL(&lookupLock);
+		for (auto &lookup : apiLookups)
+		{
+			if (lookup.ticket) continue;
+			if (!++nextLookupTicket) ++nextLookupTicket;
+			lookup.ticket = nextLookupTicket;
+			lookup.done = false;
+			strlcpy(lookup.host, host, sizeof(lookup.host));
+			request = &lookup;
+			break;
+		}
+		portEXIT_CRITICAL(&lookupLock);
+		if (!request) return EAGAIN;
+
+		void *ticket = reinterpret_cast<void *>(request->ticket);
+		const bool posted = tcpip_try_callback(startApiLookup, ticket) == ERR_OK;
+		for (;;)
+		{
+			const uint32_t elapsed = millis() - started;
+			portENTER_CRITICAL(&lookupLock);
+			const bool done = request->done;
+			const uint32_t ip = request->address;
+			const bool stop = !posted || done || elapsed >= timeoutMs;
+			if (stop) request->ticket = 0;
+			portEXIT_CRITICAL(&lookupLock);
+			if (stop)
+			{
+				if (!posted) return EAGAIN;
+				if (!done || elapsed >= timeoutMs) return ETIMEDOUT;
+				if (!ip) return EHOSTUNREACH;
+				address = ip;
+				return 0;
+			}
+			vTaskDelay(pdMS_TO_TICKS(std::min<uint32_t>(5, timeoutMs - elapsed)));
+		}
+	}
+
 	// Retain the socket error before closing the descriptor. WiFiClient::connect()
 	// can return after select() or SO_ERROR with errno still set to EINPROGRESS.
 	int connectApiSocket(WiFiClient &client, const char *host, uint16_t port,
 						 unsigned long timeoutMs, const char *&stage)
 	{
+		const uint32_t started = millis();
 		IPAddress address;
 		stage = "resolve";
-		if (!WiFi.hostByName(host, address))
-		{
-			return EHOSTUNREACH;
-		}
+		const int resolveError = resolveApiHost(host, address, started, timeoutMs);
+		if (resolveError != 0) return resolveError;
+		if (uint32_t(millis() - started) >= timeoutMs) return ETIMEDOUT;
 
 		stage = "socket";
 		const int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -601,7 +691,10 @@ namespace
 			fd_set writable;
 			FD_ZERO(&writable);
 			FD_SET(fd, &writable);
-			timeval wait = {static_cast<long>(timeoutMs / 1000), static_cast<long>((timeoutMs % 1000) * 1000)};
+			const uint32_t elapsed = millis() - started;
+			if (elapsed >= timeoutMs) return fail(ETIMEDOUT);
+			const uint32_t remaining = timeoutMs - elapsed;
+			timeval wait = {static_cast<long>(remaining / 1000), static_cast<long>((remaining % 1000) * 1000)};
 			const int ready = select(fd + 1, nullptr, &writable, nullptr, &wait);
 			if (ready <= 0)
 			{
@@ -1618,6 +1711,59 @@ static void dropUploadClient(WiFiClient *client)
 	esp_task_wdt_reset();
 }
 
+// Retry the same file offset before giving up on the HTTP request. Never
+// hold the SD bus while waiting between attempts or sending over TCP.
+static const char *readAudioUploadChunk(sd_bus::SdFile &file, const char *path, size_t offset,
+									   uint8_t *buffer, size_t chunkSize, unsigned long bodyStartMs,
+									   unsigned long sendBudgetMs, size_t &bytesRead)
+{
+	const unsigned long startMs = millis();
+	const unsigned long elapsedMs = startMs - bodyStartMs;
+	if (elapsedMs >= sendBudgetMs)
+		return "upload_send_budget_exhausted";
+
+	const unsigned long readBudgetMs = std::min(SD_BUS_LOCK_TIMEOUT_MS, sendBudgetMs - elapsedMs);
+	constexpr unsigned int kReadAttempts = 3;
+	sd_bus::ReadResult result{sd_bus::ReadStatus::LockTimeout, 0, 0};
+	unsigned int attempts = 0;
+	while (attempts < kReadAttempts)
+	{
+		const unsigned long readElapsedMs = millis() - startMs;
+		if (readElapsedMs >= readBudgetMs)
+			break;
+
+		result = file.readAt(offset, buffer, chunkSize, readBudgetMs - readElapsedMs,
+							 attempts == 0 ? nullptr : path);
+		++attempts;
+		if (result.status == sd_bus::ReadStatus::Ok)
+		{
+			bytesRead = result.bytes;
+			return nullptr;
+		}
+		if (result.status == sd_bus::ReadStatus::InvalidFile || result.status == sd_bus::ReadStatus::LockTimeout)
+			break;
+		if (attempts < kReadAttempts)
+			delay(20);
+	}
+
+	const char *detail = "no_data";
+	switch (result.status)
+	{
+		case sd_bus::ReadStatus::LockTimeout: detail = "bus_lock_timeout"; break;
+		case sd_bus::ReadStatus::InvalidFile: detail = "invalid_file"; break;
+		case sd_bus::ReadStatus::OpenFailed: detail = "reopen_failed"; break;
+		case sd_bus::ReadStatus::SeekFailed: detail = "seek_failed"; break;
+		default: break;
+	}
+	logLocalWarnf("[Upload] SD read stopped reason=%s offset=%zu requested=%zu attempts=%u elapsed_ms=%lu errno=%d",
+				  detail, offset, chunkSize, attempts, millis() - startMs, result.errorNumber);
+	if (result.status == sd_bus::ReadStatus::LockTimeout)
+		return "sd_bus_timeout";
+
+	storage_recordReadError();
+	return "sd_read_failed";
+}
+
 bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 {
 	ensureUploadResources();
@@ -1687,7 +1833,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 	}
 
 	bool overallResult = false;
-	String sourcePath = String(request.path);
+	const String sourcePath(request.path);
 	size_t fileSize = request.fileSize;
 
 	// PSRAM mode: data is already in memory, no file to open
@@ -1710,161 +1856,13 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		sd_bus::SdFile fileProbe = sd_bus::open(sourcePath, FILE_READ);
 		if (!fileProbe)
 		{
-			// Record storage read error
-			extern void storage_recordReadError();
 			storage_recordReadError();
+			setUploadFailureReason("open_failed");
+			if (uploadMutex != nullptr) xSemaphoreGive(uploadMutex);
+			return false;
 		}
-		if (!fileProbe)
-		{
-			// File might have been renamed after time sync (unsynced_*.wav -> timestamp.wav)
-			// Try to find the renamed file by recalculating the path from recordedAtMs
-			if (sourcePath.indexOf("/unsynced_") >= 0 && request.recordedAtMs > 0)
-			{
-				// Calculate the corrected epoch from recordedAtMs
-				time_t correctedEpoch = calculateEpochFromMillis(request.recordedAtMs);
-				if (isEpochValid(correctedEpoch))
-				{
-					// Generate the new path based on corrected timestamp
-					struct tm timeinfo;
-					gmtime_r(&correctedEpoch, &timeinfo);
-					char timePart[32];
-					strftime(timePart, sizeof(timePart), "%Y-%m-%d-%H-%M-%S.wav", &timeinfo);
-
-					// Determine base directory (could be /queue or /inbox)
-					String baseDir = "/queue";
-					if (sourcePath.startsWith("/inbox"))
-					{
-						baseDir = "/inbox";
-						char dirPath[64];
-						strftime(dirPath, sizeof(dirPath), "/inbox/%Y/%m/%d", &timeinfo);
-						baseDir = String(dirPath);
-					}
-
-					String newPath = baseDir + "/" + String(timePart);
-
-					// Try the new path
-					sd_bus::SdFile newFileProbe = sd_bus::open(newPath, FILE_READ);
-					if (newFileProbe)
-					{
-						sourcePath = newPath;
-						fileSize = newFileProbe.size();
-						newFileProbe.close();
-					}
-					else
-					{
-						// New path doesn't exist either, try to find any file in /queue with matching size
-						// This is a fallback in case the rename happened differently
-						if (isStorageModeSdCard() && sd_bus::exists("/queue"))
-						{
-							sd_bus::SdFile queueDir = sd_bus::open("/queue");
-							if (queueDir && queueDir.isDirectory())
-							{
-								bool found = false;
-								while (true)
-								{
-									sd_bus::SdFile entry = queueDir.openNextFile();
-									if (!entry)
-									{
-										break;
-									}
-									if (!entry.isDirectory())
-									{
-										String entryPath = String(entry.name());
-										if (!entryPath.startsWith("/"))
-										{
-											entryPath = "/queue/" + entryPath;
-										}
-										// Skip marker files
-										if (!entryPath.endsWith(".uploaded") && entryPath.endsWith(".wav"))
-										{
-											size_t entrySize = entry.size();
-											entry.close();
-											// Check if size matches (within reasonable tolerance)
-											if (entrySize > 0 && entrySize == request.fileSize)
-											{
-												sourcePath = entryPath;
-												fileSize = entrySize;
-												found = true;
-												break;
-											}
-										}
-										else
-										{
-											entry.close();
-										}
-									}
-									else
-									{
-										entry.close();
-									}
-								}
-								queueDir.close();
-								if (found)
-								{
-									// Found a matching file, continue
-								}
-								else
-								{
-									// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
-									setUploadFailureReason("open_failed");
-									if (uploadMutex != nullptr)
-									{
-										xSemaphoreGive(uploadMutex);
-									}
-									return false;
-								}
-							}
-							else
-							{
-								queueDir.close();
-								// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
-								setUploadFailureReason("open_failed");
-								if (uploadMutex != nullptr)
-								{
-									xSemaphoreGive(uploadMutex);
-								}
-								return false;
-							}
-						}
-						else
-						{
-							// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
-							setUploadFailureReason("open_failed");
-							if (uploadMutex != nullptr)
-							{
-								xSemaphoreGive(uploadMutex);
-							}
-							return false;
-						}
-					}
-				}
-				else
-				{
-					// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
-					setUploadFailureReason("open_failed");
-					if (uploadMutex != nullptr)
-					{
-						xSemaphoreGive(uploadMutex);
-					}
-					return false;
-				}
-			}
-			else
-			{
-				// sendEvent("audio_upload_failed", "{\"reason\":\"file_open\",\"path\":\"" + sourcePath + "\"}");
-				setUploadFailureReason("open_failed");
-				if (uploadMutex != nullptr)
-				{
-					xSemaphoreGive(uploadMutex);
-				}
-				return false;
-			}
-		}
-		else
-		{
-			fileSize = fileProbe.size();
-			fileProbe.close();
-		}
+		fileSize = fileProbe.size();
+		fileProbe.close();
 	}
 
 	const String boundary = "----BoondockBoundary";
@@ -1878,24 +1876,10 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		uploadFileName = "audio.wav";
 	}
 
-	// TO-DO Should this be on the device or in the API
-	// Timestamp from filename (2026-09-07-06-27-23.wav -> 2026-09-07T06:27:23Z); fallback if unparseable.
-	String isoTimestamp;
-	{
-		int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
-		unsigned long sfx = 0;
-		if (std::sscanf(uploadFileName.c_str(), "%d-%d-%d-%d-%d-%d_%lu.wav", &y, &mo, &d, &hh, &mm, &ss, &sfx) == 7 ||
-			std::sscanf(uploadFileName.c_str(), "%d-%d-%d-%d-%d-%d.wav", &y, &mo, &d, &hh, &mm, &ss) == 6)
-		{
-			char buf[32];
-			std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", y, mo, d, hh, mm, ss);
-			isoTimestamp = String(buf);
-		}
-	}
-	if (isoTimestamp.isEmpty())
-	{
-		isoTimestamp = formatIsoTimestamp(request.recordedAtEpoch, request.recordedAtMs);
-	}
+	// A fallback retained across reboot has no recoverable UTC. Edge accepts
+	// an absent timestamp, but rejects uptime strings as ISO 8601.
+	const String isoTimestamp = isEpochValid(request.recordedAtEpoch)
+		? formatIsoTimestamp(request.recordedAtEpoch, 0) : String();
 
 	// convertToMp3 will be set per-endpoint in the loop below
 
@@ -1908,9 +1892,13 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 						  "Content-Disposition: form-data; name=\"filename\"" + lineBreak + lineBreak +
 						  uploadFileName + lineBreak;
 
-	String timestampPart = "--" + boundary + lineBreak +
-						   "Content-Disposition: form-data; name=\"timestamp\"" + lineBreak + lineBreak +
-						   isoTimestamp + lineBreak;
+	String timestampPart;
+	if (!isoTimestamp.isEmpty())
+	{
+		timestampPart = "--" + boundary + lineBreak +
+			"Content-Disposition: form-data; name=\"timestamp\"" + lineBreak + lineBreak +
+			isoTimestamp + lineBreak;
+	}
 
 	String tagsPart;
 	if (sendTags)
@@ -1927,7 +1915,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		recorderObject["durationMs"] = request.durationMs;
 		recorderObject["size"] = static_cast<uint32_t>(fileSize);
 		recorderObject["dataBytes"] = static_cast<uint32_t>(request.sizeBytes);
-		recorderObject["timestamp"] = isoTimestamp;
+		if (!isoTimestamp.isEmpty()) recorderObject["timestamp"] = isoTimestamp;
 		recorderObject["path"] = uploadFileName;
 		if (request.peakDb > -120.0f)
 		{
@@ -2017,7 +2005,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		sd_bus::SdFile audioFile;
 		if (!request.isPsramMode)
 		{
-			// SD card mode: open file (use updated sourcePath if file was renamed)
+			// SD card mode: open the selected file
 			if (!isStorageModeSdCard())
 			{
 				break;
@@ -2042,6 +2030,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				eventPartBytes + fileHeader.length() + closing.length() + fileSize;
 
 		bool attemptSuccess = true;
+		bool localSdFailure = false;
 		String attemptError;
 		SocketWriteDeadline writeDeadline;
 		size_t audioBytesWritten = 0;
@@ -2092,7 +2081,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				!writeAudioUploadBuffer(uploadFd, "\r\n", 2, bodySendStartMs, sendBudgetMs, writeDeadline) ||
 				!writePart(headers) ||
 				!writeAudioUploadBuffer(uploadFd, "\r\n", 2, bodySendStartMs, sendBudgetMs, writeDeadline) ||
-				!writePart(macPart) || !writePart(filenamePart) || !writePart(timestampPart) ||
+				!writePart(macPart) || !writePart(filenamePart) || (!timestampPart.isEmpty() && !writePart(timestampPart)) ||
 				(sendTags && !writePart(tagsPart)) ||
 				(attachEvents && (!writePart(eventsHeader) ||
 					!writeAudioUploadBuffer(uploadFd, eventBatch.json.get(), eventBatch.bytes, bodySendStartMs, sendBudgetMs, writeDeadline) ||
@@ -2129,11 +2118,11 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				}
 				else
 				{
-					bytesRead = audioFile.read(uploadBuffer, chunkSize);
-					if (bytesRead == 0)
+					bodyFailReason = readAudioUploadChunk(audioFile, sourcePath.c_str(), audioBytesWritten, uploadBuffer,
+														 chunkSize, bodySendStartMs, sendBudgetMs, bytesRead);
+					if (bodyFailReason != nullptr)
 					{
-						storage_recordReadError();
-						bodyFailReason = "sd_read_failed";
+						localSdFailure = true;
 						break;
 					}
 				}
@@ -2158,7 +2147,7 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 				const bool sendBudgetOnly = writeDeadline.budgetExpired && !writeDeadline.progressTimedOut;
 				const char *failure = sendBudgetOnly ? "upload_send_budget_exhausted" : bodyFailReason;
 				attemptError = failure;
-				if (strcmp(bodyFailReason, "sd_read_failed") != 0)
+				if (!localSdFailure)
 				{
 					if (writeDeadline.progressTimedOut && g_cloudPathAudioStalls < kAudioStallsBeforeRecovery)
 					{
@@ -2288,6 +2277,16 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 		if (!request.isPsramMode)
 		{
 			audioFile.close();
+		}
+
+		// The same local file feeds every endpoint. Let the queue retry it
+		// without charging this failure to any server or circuit breaker.
+		if (localSdFailure)
+		{
+			setUploadFailureReason(attemptError.c_str());
+			if (uploadMutex != nullptr)
+				xSemaphoreGive(uploadMutex);
+			return false;
 		}
 
 		// Record endpoint request metrics
@@ -3603,28 +3602,11 @@ static bool eventConnectionReady()
 		   network_canUploadAudio();
 }
 
-static void runEventSendForEntry(EventQueueEntry &entry)
+// True means a complete HTTP request was written. An unsent event stays
+// at the head for the next attempt or the next multipart audio upload.
+static bool runEventSendForEntry(EventQueueEntry &entry)
 {
-	if (!isWiFiConnected())
-	{
-		logDebugf("[Event] Dropping event (WiFi not connected): type=%s", entry.eventType);
-#if EVENT_DEBUG_LOGS
-		EVENT_DEBUG_LOGF("[EventDebug] Dropped event (WiFi disconnected): type=%s", entry.eventType);
-#endif
-		return;
-	}
-	if (wifiConnectedAtMs > 0)
-	{
-		unsigned long timeSinceWiFiConnect = millis() - wifiConnectedAtMs;
-		if (timeSinceWiFiConnect < kEventSendDelayAfterWiFiConnectMs)
-		{
-			xQueueSendToFront(eventQueue, &entry, 0);
-#if EVENT_DEBUG_LOGS
-			EVENT_DEBUG_LOGF("[EventDebug] Deferred event (WiFi warmup %lums): type=%s", timeSinceWiFiConnect, entry.eventType);
-#endif
-			return;
-		}
-	}
+	if (!eventConnectionReady()) return false;
 #if EVENT_DEBUG_LOGS
 	EVENT_DEBUG_LOGF("[EventDebug] Sending event: type=%s", entry.eventType);
 #endif
@@ -3655,11 +3637,12 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 	serializeJson(doc, jsonPayload);
 	const unsigned long eventSendStartMs = millis();
 	constexpr unsigned long kMaxEventSendTimeMs = 10000;
+	bool written = false;
 	bool sent = false;
 	size_t eventOrder[kApiEndpointCount];
 	size_t eventOrderCount = 0;
 	getHealthyEndpointIndices(eventOrder, kApiEndpointCount, eventOrderCount);
-	for (size_t ei = 0; ei < eventOrderCount; ++ei)
+	for (size_t ei = 0; ei < eventOrderCount && !written; ++ei)
 	{
 		size_t idx = eventOrder[ei];
 		if ((millis() - eventSendStartMs) >= kMaxEventSendTimeMs)
@@ -3705,17 +3688,23 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 		headers += "Content-Type: application/json\r\n";
 		headers += "Content-Length: " + String(jsonPayload.length()) + "\r\n";
 		headers += "Connection: close\r\n";
-		client.print(requestLine + "\r\n");
-		client.print(headers);
-		client.print("\r\n");
-		client.print(jsonPayload);
-		unsigned long timeRemaining = kMaxApiOperationTimeMs - (millis() - attemptStartMs);
-		if (timeRemaining <= 0)
+		if (client.print(requestLine + "\r\n") != requestLine.length() + 2 ||
+			client.print(headers) != headers.length() || client.print("\r\n") != 2 ||
+			client.print(jsonPayload) != jsonPayload.length())
 		{
-			logWarnf("[Event] Timeout exceeded before response wait, aborting endpoint %zu\n", idx);
+			client.stop();
+			logLocalWarnf("[Event] Incomplete write for %s on endpoint %zu", entry.eventType, idx);
+			continue;
+		}
+		written = true;
+		const unsigned long elapsed = millis() - attemptStartMs;
+		if (elapsed >= kMaxApiOperationTimeMs)
+		{
+			logLocalWarnf("[Event] Timeout exceeded before response wait, aborting endpoint %zu\n", idx);
 			client.stop();
 			continue;
 		}
+		const unsigned long timeRemaining = kMaxApiOperationTimeMs - elapsed;
 		constexpr unsigned long kMaxResponseWaitMs = 2000;
 		unsigned long responseTimeoutMs = (timeRemaining < kMaxResponseWaitMs) ? timeRemaining : kMaxResponseWaitMs;
 		unsigned long responseTimer = millis();
@@ -3847,32 +3836,18 @@ static void runEventSendForEntry(EventQueueEntry &entry)
 			network_updateEndpointHealthScore(idx);
 		}
 	}
-	if (!sent)
+	if (!sent && (deviceStartupMs == 0 || millis() - deviceStartupMs >= kEventSendFailureGracePeriodMs))
 	{
-#if EVENT_DEBUG_LOGS
-		EVENT_DEBUG_LOGF("[EventDebug] Failed to send event: type=%s (elapsed=%lums)",
-				 entry.eventType, millis() - eventSendStartMs);
-#endif
-		if (deviceStartupMs > 0)
-		{
-			unsigned long timeSinceStartup = millis() - deviceStartupMs;
-			if (timeSinceStartup >= kEventSendFailureGracePeriodMs)
-			{
-				logWarnf("[Network] Event failed to send to server (event_type: %s)\n", entry.eventType);
-			}
-		}
-		else
-		{
-			logWarnf("[Network] Event failed to send to server (event_type: %s)\n", entry.eventType);
-		}
+		logLocalWarnf("[Event] %s: type=%s", written ? "Sent without confirmation" : "Request not sent", entry.eventType);
 	}
 #if EVENT_DEBUG_LOGS
-	else
-	{
+	if (sent)
 		EVENT_DEBUG_LOGF("[EventDebug] Sent event OK: type=%s (elapsed=%lums)",
-				 entry.eventType, millis() - eventSendStartMs);
-	}
+						 entry.eventType, millis() - eventSendStartMs);
+	else if (written)
+		EVENT_DEBUG_LOGF("[EventDebug] Sent without confirmation: type=%s", entry.eventType);
 #endif
+	return written;
 }
 
 void network_drainEvents()
@@ -3886,18 +3861,45 @@ void network_drainEvents()
 	size_t drainedCount = 0;
 	const unsigned long drainStartMs = millis();
 #endif
+	// NetworkTask is the only consumer. Back off only the failed event.
+	// An upload may remove it before the next standalone attempt.
+	static uint32_t retryDelayMs = 0;
+	static uint32_t failedAt = 0;
+	static uint32_t failedSequence = 0;
+
 	while (eventConnectionReady())
 	{
 		EventQueueEntry entry;
-		if (xQueueReceive(queue, &entry, 0) != pdTRUE)
+		xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
+		const bool pending = xQueuePeek(queue, &entry, 0) == pdTRUE;
+		xSemaphoreGive(eventQueueMutex);
+		if (!pending) break;
+
+		const uint32_t sequence = entry.sequence;
+		if (sequence != failedSequence) retryDelayMs = 0;
+		if (uint32_t(millis() - failedAt) < retryDelayMs) break;
+		if (!runEventSendForEntry(entry))
 		{
+			retryDelayMs = retryDelayMs ? std::min<uint32_t>(retryDelayMs * 2, 30000) : 1000;
+			failedSequence = sequence;
+			failedAt = millis();
+			EVENT_DEBUG_LOGF("[EventDebug] Unsent event: type=%s retry_ms=%lu", entry.eventType,
+							 static_cast<unsigned long>(retryDelayMs));
 			break;
 		}
-		runEventSendForEntry(entry);
+		retryDelayMs = 0;
+		// A full queue can evict the original while the request is in flight.
+		// Never consume its replacement. Reuse the large entry buffer.
+		xSemaphoreTake(eventQueueMutex, portMAX_DELAY);
+		if (xQueuePeek(queue, &entry, 0) == pdTRUE && entry.sequence == sequence)
+			xQueueReceive(queue, &entry, 0);
+		xSemaphoreGive(eventQueueMutex);
 #if EVENT_DEBUG_LOGS
 		++drainedCount;
 #endif
 		esp_task_wdt_reset();
+		// A successful event can supply the token needed by a queued WAV.
+		if (hasApiAuthToken() && (uploadQueue_getPendingCount() || psramQueue_getPendingCount())) break;
 		vTaskDelay(pdMS_TO_TICKS(1));
 	}
 #if EVENT_DEBUG_LOGS

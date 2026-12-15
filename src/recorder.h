@@ -53,6 +53,10 @@ bool recorder_isRecording();
 // Start a sample recording without threshold checks (for SAMPLE command)
 bool recorder_startSampleRecording();
 
+#if defined(ECHO)
+void recorder_updateRecentPath(const String &from, const String &to, time_t epoch);
+#endif
+
 // Get last recording information
 time_t recorder_getLastRecordingEpoch();
 uint32_t recorder_getLastRecordingDurationMs();

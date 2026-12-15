@@ -78,7 +78,7 @@ String getApiAuthToken();
 // Returns a complete HTTP Authorization header for the current API token, or an
 // empty string before the events API has supplied one. Includes the trailing CRLF.
 String getApiAuthorizationHeader();
-String formatIsoTimestamp(time_t epochSeconds, unsigned long recordedAtMs);
+String formatIsoTimestamp(time_t epochSeconds, uint64_t recordedAtMs);
 String formatIsoTimestampWithMs(time_t epochSeconds, unsigned long recordedAtMs);
 String getFormattedTimeWithTimezone(); // Returns "HH:MM:SS" with timezone offset applied
 size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int16_t *destination, size_t destinationSamples);
@@ -87,7 +87,6 @@ size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int
 extern uint8_t g_effectiveRecordInputChannel;
 void syncEffectiveRecordInputChannelFromAppSettings();
 #endif
-String createRecordingPath();
 bool ensureStorage();
 
 // Storage mode functions
@@ -108,9 +107,12 @@ bool hasSdCardRecordingError(); // Returns true if recordToSdCard is enabled but
 // Log file path helpers
 String getLatestLogPath(); // Get path to today's (latest) log file
 
-// Timestamp recalculation functions
-time_t calculateEpochFromMillis(unsigned long recordedAtMs);
-bool renameRecordingFile(const String &oldPath, time_t correctedEpoch, unsigned long recordedAtMs);
+// Uptime values passed here must belong to this boot.
+uint64_t recordingUptimeMs();
+time_t calculateEpochFromMillis(uint64_t recordedAtMs);
+String recordingBasename(time_t epoch, uint64_t startMs, bool suffix = false);
+String pendingRecordingPath(const String &basename);
+void recordings_correctSummary(const String &source, const String &destination);
 
 // Device ID (MAC address) functions
 const String &getDeviceId(); // Returns 12-digit uppercase MAC address without colons

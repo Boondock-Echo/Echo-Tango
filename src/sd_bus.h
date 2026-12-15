@@ -34,6 +34,23 @@ namespace sd_bus
         bool locked_ = false;
     };
 
+    enum class ReadStatus
+    {
+        Ok,
+        LockTimeout,
+        InvalidFile,
+        OpenFailed,
+        SeekFailed,
+        NoData
+    };
+
+    struct ReadResult
+    {
+        ReadStatus status;
+        size_t bytes;
+        int errorNumber;
+    };
+
     class SdFile : public Stream
     {
     public:
@@ -53,6 +70,8 @@ namespace sd_bus
         size_t write(const uint8_t *buf, size_t size) override;
 
         size_t read(uint8_t *buf, size_t size);
+        ReadResult readAt(uint32_t offset, uint8_t *buf, size_t size,
+                          uint32_t lockTimeoutMs, const char *reopenPath);
         bool seek(uint32_t pos);
         void close();
         size_t size();
