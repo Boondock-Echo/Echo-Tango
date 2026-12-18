@@ -16,6 +16,8 @@ void recorder_invalidatePendingDirectoryCache();
 
 // Get recording statistics for current session
 struct RecordingStats {
+    uint32_t activeElapsedMs = 0;
+    size_t activeBytes = 0;
     int recordingCount = 0;
     uint64_t totalDurationMs = 0;
     int uploadedCount = 0;

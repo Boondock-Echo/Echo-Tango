@@ -1108,36 +1108,29 @@ static bool writeSettingsJson(const String& json)
         if (nvs_openNamespace(kSettingsNamespace, false, prefs))
         {
             uint8_t activeSlotValue = (targetSlot == kKeySlot0) ? 0 : 1;
-            NvsResult result = nvs_writeUChar(prefs, kKeyActiveSlot, activeSlotValue);
-            
-            if (result != NvsResult::SUCCESS)
-            {
-            }
-            
-            // Remove old slot if it exists (cleanup)
-            if (currentSlot != nullptr)
+            success = nvs_writeUChar(prefs, kKeyActiveSlot, activeSlotValue) == NvsResult::SUCCESS;
+            if (success && currentSlot != nullptr)
             {
                 nvs_removeKey(prefs, currentSlot);
             }
-            
             nvs_closeNamespace(prefs);
         }
         else
         {
+            success = false;
         }
-        
-        // Update backup
-        g_lastKnownGoodJson = json;
-        g_hasLastKnownGood = true;
-    }
-    else
-    {
-        String errorMsg = settings_getLastError();
-        if (errorMsg.length() > 0)
+
+        if (success)
         {
+            g_lastKnownGoodJson = json;
+            g_hasLastKnownGood = true;
+        }
+        else
+        {
+            setSettingsError("Failed to activate saved settings in NVS");
         }
     }
-    
+
     releaseSettingsMutex();
     
     return success;
@@ -1429,8 +1422,6 @@ static bool jsonToAppSettings(const JsonObject &root)
                                  boolToString(appSettings.sdCard.useSdCard),
                                  boolToString(newValue));
                 appSettings.sdCard.useSdCard = newValue;
-                // Re-evaluate storage mode when useSdCard changes
-                storage_revaluateMode();
             }
         }
         if (sdCard.containsKey(JsonKeys::RECORD_TO_SD_CARD) || sdCard.containsKey("recordToSdCard"))
@@ -1442,8 +1433,6 @@ static bool jsonToAppSettings(const JsonObject &root)
                                  boolToString(appSettings.sdCard.recordToSdCard),
                                  boolToString(newValue));
                 appSettings.sdCard.recordToSdCard = newValue;
-                // Re-evaluate storage mode when recordToSdCard changes
-                storage_revaluateMode();
             }
         }
         if (sdCard.containsKey(JsonKeys::MODE_1BIT) || sdCard.containsKey("mode1bit"))
@@ -2423,6 +2412,14 @@ void settings_clearDebounce()
 {
     g_lastSettingsChangeMs = 0;
     g_pendingSettingsSave = false;
+}
+
+static bool saveSerialSettings()
+{
+    settings_clearDebounce();
+    if (settings_save()) return true;
+    g_pendingSettingsSave = true; // Allow retrying SET even if RAM already matches.
+    return false;
 }
 
 String settings_getAllJson()
@@ -4257,8 +4254,6 @@ bool settings_setParam(const String &param, const String &value)
                          boolToString(appSettings.sdCard.useSdCard),
                          boolToString(newValue));
         appSettings.sdCard.useSdCard = newValue;
-        // Re-evaluate storage mode when useSdCard changes
-        storage_revaluateMode();
         return settings_save();
     }
     if (lowerParam == "sdcard.recordtosdcard")
@@ -4274,8 +4269,6 @@ bool settings_setParam(const String &param, const String &value)
                          boolToString(appSettings.sdCard.recordToSdCard),
                          boolToString(newValue));
         appSettings.sdCard.recordToSdCard = newValue;
-        // Re-evaluate storage mode when recordToSdCard changes
-        storage_revaluateMode();
         return settings_save();
     }
     if (lowerParam == "sdcard.mode1bit")
@@ -4620,6 +4613,9 @@ void settings_processSerial()
                         RELEASE_AND_BREAK();
                     }
                     bool ok = settings_setParam(param, value);
+                    // A debounced setter only updated RAM. Commit before acknowledging SET.
+                    if (ok && g_pendingSettingsSave)
+                        ok = saveSerialSettings();
                     if (ok)
                     {
                         String accepted = settings_getParam(param);
@@ -4634,7 +4630,7 @@ void settings_processSerial()
                 }
                 else if (cmd == "SAVE" || cmd == "STORE")
                 {
-                    bool ok = settings_save();
+                    bool ok = saveSerialSettings();
                     if (ok) cliOk(); else cliError(ERR_HW_ERROR, "failed to save settings");
                 }
                 else if (cmd == "RELOAD" || cmd == "LOAD" || cmd == "REFRESH")
@@ -4644,7 +4640,6 @@ void settings_processSerial()
                 }
                 else if (cmd == "READCONFIG" || cmd == "READCONFIGURATIONS" || cmd == "EXPORT" || cmd == "DUMP" || cmd == "DUMPCONFIG")
                 {
-                    settings_reload();
                     String json = settings_getAllJson();
                     if (json.length() == 0) json = "{}";
                     DynamicJsonDocument wrapper(4096);

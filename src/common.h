@@ -87,7 +87,11 @@ size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int
 extern uint8_t g_effectiveRecordInputChannel;
 void syncEffectiveRecordInputChannelFromAppSettings();
 #endif
-bool ensureStorage();
+bool storage_begin(); // Setup only, before tasks start.
+bool ensureStorage(); // Cached availability. Never mounts on the caller's task.
+void storage_service(); // MaintenanceTask owns runtime mount changes.
+void storage_beginClip();
+void storage_endClip();
 
 // Storage mode functions
 StorageMode getStorageMode();
@@ -95,9 +99,7 @@ bool isStorageModePsram();
 bool isStorageModeSdCard();
 bool isSdCardPermanentlyDisabled(); // Returns true if SD card failed at startup and is disabled until reboot
 void storage_permanentlyDisableSdCard(); // Permanently disable SD card until reboot
-void storage_revaluateMode(); // Force re-evaluation of storage mode based on current settings (call when SD card settings change)
-
-// Recording storage mode functions (based on settings, not just what's mounted)
+// A clip keeps its destination through finalization, even when settings change.
 bool isRecordingModePsram();
 bool isRecordingModeSdCard();
 bool hasSdCardRecordingError(); // Returns true if recordToSdCard is enabled but SD card is not available
@@ -130,7 +132,6 @@ void storage_handleRuntimeSdCardFailure(); // Handle SD card runtime failure ret
 uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays); // Cleanup old uploaded marker files (returns count deleted)
 void storage_checkCapacityAlerts(); // Check storage capacity and log alerts if thresholds exceeded
 uint32_t storage_cleanupCorruptedFiles(); // Auto-cleanup corrupted or incomplete files (returns count deleted)
-bool storage_retryMount(); // Auto-retry storage mount with exponential backoff (returns true if mounted)
 // storage_scanLast7DaysForMissingUploads removed - using filesystem-based queue
 bool storage_deleteOldestFolderIfNeeded(); // Delete oldest folder if SD card >80% full (returns true if deleted)
 bool storage_createDayIndexFile(int year, int month, int day); // Create index file for a completed day folder (returns true if created)

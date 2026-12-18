@@ -411,6 +411,13 @@ void maintenanceTask(void *pvParameters)
     {
         unsigned long now = millis();
         
+        storage_service();
+        if (!network_hasAnyWiFiCredentials())
+        {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
         // Feed watchdog every iteration to prevent timeout during potentially long operations
         // (network operations, file operations, etc. can take >30 seconds when WiFi is unstable)
         esp_task_wdt_reset();
@@ -521,14 +528,6 @@ void maintenanceTask(void *pvParameters)
                 esp_task_wdt_reset();
             }
 
-            // Only retry mount if not permanently disabled
-            if (!g_storageHealthMetrics.mountStable && !isSdCardPermanentlyDisabled())
-            {
-                esp_task_wdt_reset(); // Feed watchdog before potentially long SD card operation
-                storage_retryMount();
-                esp_task_wdt_reset(); // Feed watchdog after SD card operation
-            }
-            
             // Check network
             static bool lastWiFiState = false;
             bool currentWiFiState = isWiFiConnected();
