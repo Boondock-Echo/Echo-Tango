@@ -83,6 +83,10 @@ namespace sd_bus
         File file_;
     };
 
+    // Unlike exists(), distinguishes a missing file from an I/O or lock failure.
+    enum class PathStatus { Present, Missing, Error };
+    PathStatus pathStatus(const char *path);
+
     bool exists(const char *path);
     bool exists(const String &path);
     bool mkdir(const char *path);

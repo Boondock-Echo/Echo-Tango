@@ -130,7 +130,7 @@ void storage_switchToPsramOnFailure(); // Switch to PSRAM when SD write fails at
 void storage_recordReadError(); // Record a storage read error
 void storage_handleRuntimeSdCardFailure(); // Handle SD card runtime failure retry and reboot logic (call from maintenance task)
 uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays); // Cleanup old uploaded marker files (returns count deleted)
-void storage_checkCapacityAlerts(); // Check storage capacity and log alerts if thresholds exceeded
+void storage_checkCapacityAlerts(bool refresh = true); // Check storage capacity and log alerts if thresholds exceeded
 uint32_t storage_cleanupCorruptedFiles(); // Auto-cleanup corrupted or incomplete files (returns count deleted)
 // storage_scanLast7DaysForMissingUploads removed - using filesystem-based queue
 bool storage_deleteOldestFolderIfNeeded(); // Delete oldest folder if SD card >80% full (returns true if deleted)

@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <cstring>
+#include <cstdio>
+#include <sys/stat.h>
 #include <esp_attr.h>
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
@@ -98,6 +100,7 @@ namespace sd_bus
     namespace
     {
         SemaphoreHandle_t g_sdBusMutex = nullptr;
+        char g_sdMountPoint[64] = {}; // Access only while holding the SD bus.
 
         void ensureMutex()
         {
@@ -365,6 +368,24 @@ namespace sd_bus
         return SdFile(file_.openNextFile(mode));
     }
 
+    PathStatus pathStatus(const char *path)
+    {
+        Guard g;
+        if (!g.locked() || !path || path[0] != '/' || !g_sdMountPoint[0] ||
+            SD_MMC.cardType() == CARD_NONE)
+            return PathStatus::Error;
+
+        char fullPath[192];
+        const int n = std::snprintf(fullPath, sizeof(fullPath), "%s%s", g_sdMountPoint, path);
+        if (n <= 0 || size_t(n) >= sizeof(fullPath))
+            return PathStatus::Error;
+        struct stat info = {};
+        errno = 0;
+        if (::stat(fullPath, &info) == 0)
+            return PathStatus::Present;
+        return errno == ENOENT ? PathStatus::Missing : PathStatus::Error;
+    }
+
     bool exists(const char *path)
     {
         Guard g;
@@ -492,7 +513,14 @@ namespace sd_bus
         {
             return false;
         }
-        return SD_MMC.begin(mountpoint, mode1bit, formatIfMountFailed, frequency, maxOpenFiles);
+        if (!mountpoint || strlen(mountpoint) >= sizeof(g_sdMountPoint))
+            return false;
+        const bool mounted = SD_MMC.begin(mountpoint, mode1bit, formatIfMountFailed, frequency, maxOpenFiles);
+        if (mounted)
+            std::strcpy(g_sdMountPoint, mountpoint);
+        else
+            g_sdMountPoint[0] = '\0';
+        return mounted;
     }
 
     void unmount()
@@ -503,6 +531,7 @@ namespace sd_bus
             return;
         }
         SD_MMC.end();
+        g_sdMountPoint[0] = '\0';
     }
 
 }

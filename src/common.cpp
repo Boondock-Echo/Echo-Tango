@@ -12,6 +12,7 @@
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/task.h>
 #include "logger.h"
 #include "timekeeper.h"
 #include "network.h"
@@ -1115,7 +1116,21 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
     // Cleanup function for directory walk
     std::function<uint32_t(const String &)> cleanupDir = [&](const String &dirPath) -> uint32_t
     {
+        // The only age test for markers in /inbox uses the day folder.
+        // Do not open or enumerate a day that cannot contain expired markers.
+        int y = 0, m = 0, d = 0;
+        if (sscanf(dirPath.c_str(), "/inbox/%d/%d/%d", &y, &m, &d) == 3)
+        {
+            struct tm fileDate = {};
+            fileDate.tm_year = y - 1900;
+            fileDate.tm_mon = m - 1;
+            fileDate.tm_mday = d;
+            const time_t fileEpoch = mktime(&fileDate);
+            if (!isEpochValid(fileEpoch) || now - fileEpoch <= maxAgeSeconds)
+                return 0;
+        }
         uint32_t count = 0;
+        uint32_t examined = 0;
         sd_bus::SdFile dir = sd_bus::open(dirPath);
         if (!dir)
         {
@@ -1209,6 +1224,11 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
             }
             
             entry.close();
+            if (++examined % 32 == 0)
+            {
+                esp_task_wdt_reset();
+                vTaskDelay(1);
+            }
         }
         
         dir.close();
@@ -1349,9 +1369,10 @@ uint32_t storage_cleanupCorruptedFiles()
 }
 
 // Check storage capacity and alert if thresholds exceeded
-void storage_checkCapacityAlerts()
+void storage_checkCapacityAlerts(bool refresh)
 {
-    storage_updateHealthMetrics();
+    if (refresh)
+        storage_updateHealthMetrics();
 
     extern StorageHealthMetrics g_storageHealthMetrics;
 

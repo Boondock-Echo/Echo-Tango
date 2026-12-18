@@ -53,6 +53,8 @@ int fakeNow(timeval *v,void*){v->tv_sec=utc/1000;v->tv_usec=utc%1000*1000;return
 #define logErrorf(...)
 #define pdMS_TO_TICKS(x) 0
 const bool pdTRUE=true;
+void esp_task_wdt_reset(){}
+void vTaskDelay(unsigned){}
 bool xSemaphoreTake(void*,int){return true;}
 void xSemaphoreGive(void*){}
 bool lockPendingDirRenameAttempt(){return true;}
@@ -76,6 +78,8 @@ namespace sd_bus {
     std::map<String,String> files;
     bool failRename=false, failAppend=false;
     bool exists(String p){return files.count(p);}
+    enum class PathStatus { Present, Missing, Error };
+    PathStatus pathStatus(const char* p){return exists(p)?PathStatus::Present:PathStatus::Missing;}
     bool remove(String p){return files.erase(p);}
     bool rename(String a,String b){
         if(failRename || exists(b) || !exists(a)) return false;

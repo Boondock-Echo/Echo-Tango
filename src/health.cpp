@@ -523,8 +523,8 @@ void maintenanceTask(void *pvParameters)
                 }
 
                 esp_task_wdt_reset();
-                storage_updateHealthMetrics();
-                storage_checkCapacityAlerts();
+                // The health block already refreshed storage; eviction refreshes it too.
+                storage_checkCapacityAlerts(false);
                 esp_task_wdt_reset();
             }
 
@@ -584,20 +584,19 @@ void maintenanceTask(void *pvParameters)
             lastPeriodicHealthMs = now;
         }
         
-        // Periodic cleanup (every hour)
+        // Legacy marker retention is day-based; do not scan recordings hourly.
+        // Summary deletion belongs to explicit inbox-day eviction, not a scan
+        // that can mistake a pending-only day for deleted recordings.
         static unsigned long lastCleanupMs = 0;
         if (isStorageModeSdCard() && timeKeeper().timeIsValid())
         {
-            if (lastCleanupMs == 0 || (now - lastCleanupMs) >= ONE_HOUR_MS)
+            if (lastCleanupMs == 0 || (now - lastCleanupMs) >= 24UL * ONE_HOUR_MS)
             {
                 lastCleanupMs = now;
-                esp_task_wdt_reset(); // Feed watchdog before potentially very long cleanup operation
+                esp_task_wdt_reset();
                 storage_cleanupOldUploadedFiles(30);
-                esp_task_wdt_reset(); // Feed watchdog after cleanup
-                storage_checkCapacityAlerts();
                 esp_task_wdt_reset();
-                storage_pruneRecordingsSummariesWithoutInbox();
-                esp_task_wdt_reset();
+                storage_checkCapacityAlerts(false);
             }
         }
         
