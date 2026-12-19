@@ -1468,10 +1468,10 @@ namespace
             return;
         }
 
-        // Keep a PSRAM start in PSRAM even if SD remounts during setup.
+        // Claim SD ownership before selecting the recording backend.
+        // If SD is unavailable or busy, keep this clip in PSRAM.
+        storage_beginClip();
         const bool usePsram = isRecordingModePsram();
-        if (!usePsram)
-            storage_beginClip();
         struct ReleaseFailedOpen
         {
             ~ReleaseFailedOpen() { if (!isRecording) storage_endClip(); }
