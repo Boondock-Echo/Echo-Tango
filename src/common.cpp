@@ -1,4 +1,6 @@
 #include "common.h"
+#include <esp_timer.h>
+#include <atomic>
 #include <ArduinoJson.h>
 #include <cstring>
 #include <cstdio>
@@ -10,9 +12,11 @@
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/task.h>
 #include "logger.h"
 #include "timekeeper.h"
 #include "network.h"
+#include "networkHandller.h"
 #include "settings.h"
 #include "sd_bus.h"
 
@@ -532,9 +536,9 @@ String analyzeServerResponse(const String &response)
     return "Unknown error uploading audio to server";
 }
 
-String formatIsoTimestamp(time_t epochSeconds, unsigned long recordedAtMs)
+String formatIsoTimestamp(time_t epochSeconds, uint64_t recordedAtMs)
 {
-    if (epochSeconds > 0)
+    if (isEpochValid(epochSeconds))
     {
         struct tm timeinfo = {};
 #if defined(ESP32)
@@ -554,7 +558,7 @@ String formatIsoTimestamp(time_t epochSeconds, unsigned long recordedAtMs)
     }
 
     char fallback[32];
-    std::snprintf(fallback, sizeof(fallback), "ms-%lu", recordedAtMs);
+    std::snprintf(fallback, sizeof(fallback), "ms-%llu", (unsigned long long)recordedAtMs);
     return String(fallback);
 }
 
@@ -658,196 +662,60 @@ size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int
     return framesToCopy;
 }
 
-String createRecordingPath()
+uint64_t recordingUptimeMs()
 {
-    time_t now;
-    time(&now);
-
-    if (!isEpochValid(now))
-    {
-        // Fallback for unsynchronized clock - use millis-based naming
-        // This will be renamed later when time syncs
-        const unsigned long timestamp = millis();
-        return "/queue/unsynced_" + String(timestamp) + ".wav";
-    }
-
-    struct tm timeinfo;
-    gmtime_r(&now, &timeinfo);
-    char buffer[64];
-    strftime(buffer, sizeof(buffer), "/queue/%Y-%m-%d-%H-%M-%S.wav", &timeinfo);
-    return String(buffer);
+    return esp_timer_get_time() / 1000ULL;
 }
 
-time_t calculateEpochFromMillis(unsigned long recordedAtMs)
+// Only use uptime captured during this boot. Sample UTC and monotonic time
+// together so a late first sync does not shift every recording by the sync delay.
+time_t calculateEpochFromMillis(uint64_t recordedAtMs)
 {
-    // Calculate epoch time from millis() value using boot time tracking
-    if (!timeKeeper().hasBootTime())
-    {
-        return 0; // Boot time not recorded yet
-    }
-    
-    const unsigned long bootTimeMs = timeKeeper().getBootTimeMs();
-    const time_t bootTimeEpoch = timeKeeper().getBootTimeEpoch();
-    
-    // If boot time epoch is not set yet, we can't calculate real time
-    if (bootTimeEpoch == 0)
+    timeval utc = {};
+    gettimeofday(&utc, nullptr);
+    const uint64_t nowMs = recordingUptimeMs();
+    if (!isEpochValid(utc.tv_sec) || recordedAtMs > nowMs)
     {
         return 0;
     }
-    
-    // Calculate: realTime = bootTimeEpoch + (recordedAtMs - bootTimeMs) / 1000
-    // Handle potential overflow by using int64_t
-    const int64_t msSinceBoot = static_cast<int64_t>(recordedAtMs) - static_cast<int64_t>(bootTimeMs);
-    const int64_t secondsSinceBoot = msSinceBoot / 1000LL;
-    const time_t calculatedEpoch = static_cast<time_t>(static_cast<int64_t>(bootTimeEpoch) + secondsSinceBoot);
-    
-    return isEpochValid(calculatedEpoch) ? calculatedEpoch : 0;
+    const uint64_t utcMs = uint64_t(utc.tv_sec) * 1000 + utc.tv_usec / 1000;
+    const uint64_t ageMs = nowMs - recordedAtMs;
+    if (ageMs > utcMs)
+    {
+        return 0;
+    }
+    const time_t start = (utcMs - ageMs) / 1000;
+    return isEpochValid(start) ? start : 0;
 }
 
-bool renameRecordingFile(const String &oldPath, time_t correctedEpoch, unsigned long recordedAtMs)
+// One UTC naming rule for both storage modes. Until sync the existing
+// uptime-based basename remains recoverable on SD across a power loss.
+String recordingBasename(time_t epoch, uint64_t startMs, bool suffix)
 {
-    if (!isEpochValid(correctedEpoch))
+    char stem[24];
+    struct tm utc = {};
+    if (!isEpochValid(epoch) || !gmtime_r(&epoch, &utc) ||
+        !strftime(stem, sizeof(stem), "%Y-%m-%d-%H-%M-%S", &utc))
     {
-        return false;
+        strcpy(stem, "1970-01-01-00-00-00");
+        suffix = true;
     }
-    
-    // Only rename files in SD card mode
-    if (!isStorageModeSdCard() || !isRecordingModeSdCard())
+    if (!suffix)
     {
-        return false;
+        return String(stem) + ".wav";
     }
-    
-    if (!sd_bus::exists(oldPath))
-    {
-        return false;
-    }
-    
-    // Create new path with corrected timestamp
-    struct tm timeinfo;
-    gmtime_r(&correctedEpoch, &timeinfo);
-    
-    // Determine if file is in /queue or /inbox
-    String baseDir = "/queue";
-    if (oldPath.startsWith("/inbox"))
-    {
-        baseDir = "/inbox";
-        // Create dated subdirectory
-        char dirPath[64];
-        strftime(dirPath, sizeof(dirPath), "/inbox/%Y/%m/%d", &timeinfo);
-        baseDir = String(dirPath);
-        
-        // Ensure directory exists
-        auto ensureDirectoryRecursive = [&](const char *path) -> bool
-        {
-            String p = String(path);
-            if (p.startsWith("/"))
-            {
-                p = p.substring(1);
-            }
-            
-            String accum = String("");
-            int start = 0;
-            while (start < static_cast<int>(p.length()))
-            {
-                int slash = p.indexOf('/', start);
-                String part;
-                if (slash == -1)
-                {
-                    part = p.substring(start);
-                    start = p.length();
-                }
-                else
-                {
-                    part = p.substring(start, slash);
-                    start = slash + 1;
-                }
-                
-                if (part.length() == 0)
-                {
-                    continue;
-                }
-                
-                accum += "/" + part;
-                if (!sd_bus::exists(accum))
-                {
-                    if (!sd_bus::mkdir(accum))
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        };
-        
-        if (!sd_bus::exists(baseDir))
-        {
-            if (!ensureDirectoryRecursive(baseDir.c_str()))
-            {
-                return false;
-            }
-        }
-    }
-    
-    // Create new filename with corrected timestamp
-    char timePart[32];
-    strftime(timePart, sizeof(timePart), "%Y-%m-%d-%H-%M-%S.wav", &timeinfo);
-    String newPath = baseDir + "/" + String(timePart);
-    
-    // If file already exists with correct name, don't rename
-    if (newPath == oldPath)
-    {
-        return true;
-    }
-    
-    // Handle name collision (unlikely but possible)
-    int counter = 1;
-    String finalNewPath = newPath;
-    while (sd_bus::exists(finalNewPath))
-    {
-        char counterPart[16];
-        std::snprintf(counterPart, sizeof(counterPart), "-%d", counter);
-        int lastDot = finalNewPath.lastIndexOf('.');
-        if (lastDot > 0)
-        {
-            finalNewPath = finalNewPath.substring(0, lastDot) + String(counterPart) + finalNewPath.substring(lastDot);
-        }
-        else
-        {
-            finalNewPath = newPath + String(counterPart);
-        }
-        counter++;
-        if (counter > 100) // Safety limit
-        {
-            return false;
-        }
-    }
-    
-    // Rename the file
-    logDebugf("[Storage] Renaming recording file: %s -> %s", oldPath.c_str(), finalNewPath.c_str());
-    if (sd_bus::rename(oldPath, finalNewPath))
-    {
-        logDebugf("[Storage] File renamed successfully: %s", finalNewPath.c_str());
-        // Also rename .uploaded marker if it exists
-        String oldMarker = oldPath + ".uploaded";
-        if (sd_bus::exists(oldMarker))
-        {
-            String newMarker = finalNewPath + ".uploaded";
-            logDebugf("[Storage] Renaming .uploaded marker: %s -> %s", oldMarker.c_str(), newMarker.c_str());
-            if (sd_bus::rename(oldMarker, newMarker))
-            {
-                logDebugf("[Storage] Marker renamed successfully: %s", newMarker.c_str());
-            }
-            else
-            {
-                logDebugf("[Storage] Failed to rename marker: %s", newMarker.c_str());
-            }
-        }
-        
-        return true;
-    }
-    
-    logDebugf("[Storage] Failed to rename file: %s -> %s", oldPath.c_str(), finalNewPath.c_str());
-    return false;
+    char name[48];
+    snprintf(name, sizeof(name), "%s_%llu.wav", stem, (unsigned long long)startMs);
+    return String(name);
+}
+
+String pendingRecordingPath(const String &basename)
+{
+    char path[96];
+    const char *name = basename.c_str();
+    if (basename.length() < 19) return String();
+    snprintf(path, sizeof(path), "/pending/%.4s/%.2s/%.2s/%s", name, name + 5, name + 8, name);
+    return String(path);
 }
 
 // Storage health metrics (file scope for access from other files)
@@ -855,9 +723,11 @@ StorageHealthMetrics g_storageHealthMetrics = {};
 
 namespace
 {
-    StorageMode g_storageMode = StorageMode::SD_CARD;
-    bool g_storageInitialized = false;
-    bool g_sdCardPermanentlyDisabled = false; // Set true if SD fails at startup - ignore until reboot
+    std::atomic<StorageMode> g_storageMode{StorageMode::PSRAM};
+    std::atomic<bool> g_storageInitialized{false};
+    enum class SdOwner { Idle, Recording, Maintenance };
+    std::atomic<SdOwner> g_sdOwner{SdOwner::Idle};
+    bool g_sdCardPermanentlyDisabled = false;
     uint32_t g_storageWriteErrorCount = 0;
     uint32_t g_storageReadErrorCount = 0;
     uint32_t g_storageMountFailureCount = 0;
@@ -868,13 +738,12 @@ namespace
     constexpr uint32_t kStorageMountMaxRetries = 10; // Max retries before giving up
     
     // Runtime SD card failure tracking (for cards that worked at startup but failed later)
-    bool g_sdCardRuntimeFailure = false; // Set true when SD card fails during runtime
+    std::atomic<bool> g_sdCardRuntimeFailure{false}; // Set true when SD card fails during runtime
     unsigned long g_sdCardFailureStartMs = 0; // When runtime failure started
     unsigned long g_lastSdCardRetryAttemptMs = 0; // Last retry attempt time
     uint32_t g_sdCardRuntimeRetryCount = 0; // Retry count for runtime failures
     constexpr unsigned long kSdCardRuntimeRetryBackoffMs = 60000; // 1 minute initial backoff
     constexpr unsigned long kSdCardRuntimeMaxFailureMs = 600000; // 10 minutes before reboot
-    bool g_sdCardWasAvailableAtStartup = false; // Track if SD was available at startup
 
     bool beginSdCardMount()
     {
@@ -897,7 +766,11 @@ namespace
             }
 
             delay(100);
-            if (beginSdCardMount())
+            const unsigned long started = millis();
+            logInfof("[Storage] SD mount attempt=%d", attempt + 1);
+            const bool mounted = beginSdCardMount();
+            logInfof("[Storage] SD mount result=%d elapsed_ms=%lu", mounted, millis() - started);
+            if (mounted)
             {
                 return true;
             }
@@ -909,22 +782,17 @@ namespace
 
 StorageMode getStorageMode()
 {
-    return g_storageMode;
+    return g_sdCardRuntimeFailure ? StorageMode::PSRAM : g_storageMode.load();
 }
 
 bool isStorageModePsram()
 {
-    return g_storageMode == StorageMode::PSRAM;
+    return getStorageMode() == StorageMode::PSRAM;
 }
 
 bool isStorageModeSdCard()
 {
-    // When SD has runtime failure, treat as not available so recording uses PSRAM until remount
-    if (g_sdCardRuntimeFailure)
-    {
-        return false;
-    }
-    return g_storageMode == StorageMode::SD_CARD;
+    return getStorageMode() == StorageMode::SD_CARD;
 }
 
 bool isSdCardPermanentlyDisabled()
@@ -939,60 +807,50 @@ void storage_permanentlyDisableSdCard()
     logWarnf("[Storage] SD card permanently disabled until next reboot");
 }
 
-// Force re-evaluation of storage mode based on current settings
-// Call this when SD card settings (useSdCard, recordToSdCard) change
-void storage_revaluateMode()
+bool ensureStorage()
 {
-    // If user explicitly enables SD card, reset the permanently disabled flag
-    // This allows retry if SD card was disabled due to startup failure
-    if (appSettings.sdCard.useSdCard && g_sdCardPermanentlyDisabled)
-    {
-        logInfof("[Storage] SD card re-enabled in settings - resetting disabled flag");
-        g_sdCardPermanentlyDisabled = false;
-        g_storageMountRetryCount = 0; // Reset retry count
-        g_lastStorageMountAttemptMs = 0;
-    }
-    
-    // If SD card is currently mounted but useSdCard is now disabled, unmount it
-    if (g_storageMode == StorageMode::SD_CARD && sd_bus::cardType() != CARD_NONE)
-    {
-        if (!appSettings.sdCard.useSdCard)
-        {
-            logInfof("[Storage] SD card disabled in settings - unmounting");
-            sd_bus::unmount();
-        }
-    }
-    
-    // Reset initialization flag to force re-evaluation
-    g_storageInitialized = false;
-    
-    // Re-evaluate storage based on current settings
-    ensureStorage();
-    
-    if (g_storageMode == StorageMode::SD_CARD)
-    {
-        logInfof("[Storage] Storage mode: SD Card");
-    }
-    else if (g_storageMode == StorageMode::PSRAM)
-    {
-        logInfof("[Storage] Storage mode: PSRAM");
-    }
+    return g_storageInitialized.load();
 }
 
-// Auto-retry storage mount with exponential backoff (called from maintenance task)
-bool storage_retryMount()
+void storage_beginClip()
 {
-    if (g_storageInitialized)
+    if (!isRecordingModeSdCard())
+        return;
+    SdOwner expected = SdOwner::Idle;
+    if (g_sdOwner.compare_exchange_strong(expected, SdOwner::Recording) && !isStorageModeSdCard())
+        storage_endClip();
+}
+
+void storage_endClip()
+{
+    SdOwner expected = SdOwner::Recording;
+    g_sdOwner.compare_exchange_strong(expected, SdOwner::Idle);
+}
+
+// Only setup and MaintenanceTask may initiate a mount. A PSRAM clip can
+// continue during a mount. Disabling SD waits for the last SD clip to close.
+static bool initializeStorage(int attempts);
+
+void storage_service()
+{
+    if (!appSettings.sdCard.useSdCard)
     {
-        return true; // Already initialized
+        g_storageMountRetryCount = 0;
+        g_lastStorageMountAttemptMs = 0;
+        if (g_storageMode != StorageMode::SD_CARD || networkHandler_isUploading()) return;
+        SdOwner expected = SdOwner::Idle;
+        if (!g_sdOwner.compare_exchange_strong(expected, SdOwner::Maintenance)) return;
+        g_storageMode = StorageMode::PSRAM;
+        g_sdCardRuntimeFailure = false;
+        g_storageHealthMetrics.mountStable = false;
+        sd_bus::unmount();
+        recorder_invalidatePendingDirectoryCache();
+        g_sdOwner = SdOwner::Idle;
+        logInfof("[Storage] SD disabled");
+        return;
     }
-    
-    // Don't retry if SD card is permanently disabled (failed at startup)
-    if (g_sdCardPermanentlyDisabled)
-    {
-        return false; // SD card permanently disabled until reboot
-    }
-    
+    if (g_storageMode == StorageMode::SD_CARD || g_sdCardPermanentlyDisabled) return;
+
     const unsigned long now = millis();
     
     // Check if enough time has passed since last attempt (exponential backoff)
@@ -1007,111 +865,52 @@ bool storage_retryMount()
         }
     }
     
-    if (g_lastStorageMountAttemptMs > 0 && (now - g_lastStorageMountAttemptMs) < backoffMs)
-    {
-        return false; // Not time to retry yet
-    }
-    
-    if (g_storageMountRetryCount >= kStorageMountMaxRetries)
-    {
-        // Max retries reached, give up and use PSRAM if available
-        logErrorf("[Storage] Max mount retries (%u) reached, giving up on SD card\n",
-                 static_cast<unsigned>(kStorageMountMaxRetries));
-        return false;
-    }
-    
+    if (g_storageMountRetryCount >= kStorageMountMaxRetries ||
+        (g_storageMountRetryCount && now - g_lastStorageMountAttemptMs < backoffMs))
+        return;
+
     g_lastStorageMountAttemptMs = now;
-    g_storageMountRetryCount++;
-    
-    // Try to mount
-    return ensureStorage();
+    ++g_storageMountRetryCount;
+    initializeStorage(1);
 }
 
-bool ensureStorage()
+bool storage_begin()
 {
-    if (g_storageInitialized)
-    {
-        return true;
-    }
+    return initializeStorage(3);
+}
 
+static bool initializeStorage(int attempts)
+{
     // Check if SD card should be used based on settings
-    // Also check if SD card was permanently disabled due to startup failure
     bool shouldUseSdCard = appSettings.sdCard.useSdCard && !g_sdCardPermanentlyDisabled;
     
     if (shouldUseSdCard)
     {
-        // Check if SD_MMC is already initialized/connected
-        // If card type is not CARD_NONE, SD is already connected
-        if (sd_bus::cardType() != CARD_NONE)
+        if (sd_bus::cardType() != CARD_NONE || initializeSdCardWithRetries(attempts))
         {
-            // SD is already connected, don't end it, just mark as initialized
-            g_storageMode = StorageMode::SD_CARD;
-            g_storageInitialized = true;
-            g_storageMountRetryCount = 0; // Reset retry count on success
+            g_storageMountRetryCount = 0;
             g_lastStorageMountAttemptMs = 0;
-            return true;
-        }
-
-        // SD is not initialized, try to initialize with retry.
-        const bool sdInitialized = initializeSdCardWithRetries(3);
-
-        if (sdInitialized)
-        {
-            g_storageMountRetryCount = 0; // Reset retry count on success
-            g_lastStorageMountAttemptMs = 0;
-        }
-
-        if (sdInitialized)
-        {
-            g_storageMode = StorageMode::SD_CARD;
-            g_storageInitialized = true;
-            g_sdCardWasAvailableAtStartup = true; // Mark that SD was available at startup
             g_sdCardRuntimeFailure = false; // Reset runtime failure flag
             g_sdCardFailureStartMs = 0;
             g_sdCardRuntimeRetryCount = 0;
             g_lastSdCardRetryAttemptMs = 0;
             
-            // Update storage health metrics
-            g_storageHealthMetrics.totalBytes = sd_bus::totalBytes();
-            g_storageHealthMetrics.usedBytes = sd_bus::usedBytes();
-            g_storageHealthMetrics.freeBytes = g_storageHealthMetrics.totalBytes - g_storageHealthMetrics.usedBytes;
-            if (g_storageHealthMetrics.totalBytes > 0)
-            {
-                g_storageHealthMetrics.utilizationPercent = 
-                    (static_cast<float>(g_storageHealthMetrics.usedBytes) / 
-                     static_cast<float>(g_storageHealthMetrics.totalBytes)) * 100.0f;
-            }
+            // Leave the FAT free-space scan to the periodic health check.
             g_storageHealthMetrics.mountStable = true;
-            g_storageHealthMetrics.lastHealthCheckMs = millis();
-            
+            g_storageMode = StorageMode::SD_CARD;
+            g_storageInitialized = true;
             return true;
         }
         else
         {
-            // SD card was requested but failed to initialize at startup
-            // Permanently disable SD card and switch to PSRAM mode until reboot
-            g_storageMountFailureCount++;
+            ++g_storageMountFailureCount;
             g_storageHealthMetrics.mountFailureCount++;
             g_storageHealthMetrics.lastMountFailureMs = millis();
             g_storageHealthMetrics.mountStable = false;
-            g_sdCardPermanentlyDisabled = true;
-            logWarnf("[Storage] SD card failed at startup - permanently disabled until reboot");
-
-            // Turn off SdCard setting and reduce MAX_RECORDING_MS since SdCard isn't available
-            appSettings.sdCard.useSdCard = false;
-            appSettings.sdCard.recordToSdCard = false;
-            appSettings.audio.maxRecordingMs = DEFAULT_AUDIO_MAX_RECORDING_MS;
-
-            // Continue to check PSRAM as fallback
-        }
-    }
-    else
-    {
-        if (g_sdCardPermanentlyDisabled)
-        {
-        }
-        else
-        {
+            if (!g_storageMountRetryCount) g_storageMountRetryCount = 1;
+            g_lastStorageMountAttemptMs = millis();
+            logWarnf("[Storage] SD mount failed, retaining settings (attempt %u/%u)",
+                     unsigned(g_storageMountRetryCount), unsigned(kStorageMountMaxRetries));
         }
     }
 
@@ -1121,16 +920,6 @@ bool ensureStorage()
     {
         g_storageMode = StorageMode::PSRAM;
         g_storageInitialized = true;
-        if (g_sdCardPermanentlyDisabled)
-        {
-            logWarnf("[Storage] Using PSRAM mode (SD card failed at startup)");
-        }
-        else if (!shouldUseSdCard)
-        {
-        }
-        else
-        {
-        }
         return true;
     }
     #endif
@@ -1197,14 +986,15 @@ void storage_updateHealthMetrics()
 // Switch storage mode to PSRAM when SD card write fails
 void storage_switchToPsramOnFailure()
 {
-    // Only switch if we're currently in SD card mode and SD was available at startup
-    if (g_storageMode == StorageMode::SD_CARD && g_sdCardWasAvailableAtStartup && !g_sdCardRuntimeFailure)
+    if (isStorageModeSdCard())
     {
-        g_sdCardRuntimeFailure = true;
-        g_sdCardFailureStartMs = millis();
+        const unsigned long now = millis();
+        g_sdCardFailureStartMs = now;
         g_sdCardRuntimeRetryCount = 0;
-        g_lastSdCardRetryAttemptMs = 0;
+        g_lastSdCardRetryAttemptMs = now;
         recorder_invalidatePendingDirectoryCache();
+        g_sdCardRuntimeFailure = true;
+        logWarnf("[Storage] SD write failed - recording to PSRAM until SD remounts");
     }
 }
 
@@ -1224,8 +1014,7 @@ void storage_recordReadError()
 // Call this from maintenance task periodically
 void storage_handleRuntimeSdCardFailure()
 {
-    // Only handle if we have a runtime failure (SD was available at startup but failed later)
-    if (!g_sdCardRuntimeFailure || !g_sdCardWasAvailableAtStartup)
+    if (!g_sdCardRuntimeFailure || !appSettings.sdCard.useSdCard || g_sdOwner == SdOwner::Recording)
     {
         return;
     }
@@ -1279,7 +1068,6 @@ void storage_handleRuntimeSdCardFailure()
         logInfof("[Storage] SD card remounted successfully - switching back to SD card mode");
         g_storageMode = StorageMode::SD_CARD;
         g_storageInitialized = true;
-        g_sdCardRuntimeFailure = false;
         g_sdCardFailureStartMs = 0;
         g_sdCardRuntimeRetryCount = 0;
         g_lastSdCardRetryAttemptMs = 0;
@@ -1296,6 +1084,7 @@ void storage_handleRuntimeSdCardFailure()
         }
         g_storageHealthMetrics.mountStable = true;
         g_storageHealthMetrics.lastHealthCheckMs = millis();
+        g_sdCardRuntimeFailure = false;
     }
     else
     {
@@ -1327,7 +1116,21 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
     // Cleanup function for directory walk
     std::function<uint32_t(const String &)> cleanupDir = [&](const String &dirPath) -> uint32_t
     {
+        // The only age test for markers in /inbox uses the day folder.
+        // Do not open or enumerate a day that cannot contain expired markers.
+        int y = 0, m = 0, d = 0;
+        if (sscanf(dirPath.c_str(), "/inbox/%d/%d/%d", &y, &m, &d) == 3)
+        {
+            struct tm fileDate = {};
+            fileDate.tm_year = y - 1900;
+            fileDate.tm_mon = m - 1;
+            fileDate.tm_mday = d;
+            const time_t fileEpoch = mktime(&fileDate);
+            if (!isEpochValid(fileEpoch) || now - fileEpoch <= maxAgeSeconds)
+                return 0;
+        }
         uint32_t count = 0;
+        uint32_t examined = 0;
         sd_bus::SdFile dir = sd_bus::open(dirPath);
         if (!dir)
         {
@@ -1421,6 +1224,11 @@ uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays)
             }
             
             entry.close();
+            if (++examined % 32 == 0)
+            {
+                esp_task_wdt_reset();
+                vTaskDelay(1);
+            }
         }
         
         dir.close();
@@ -1561,9 +1369,10 @@ uint32_t storage_cleanupCorruptedFiles()
 }
 
 // Check storage capacity and alert if thresholds exceeded
-void storage_checkCapacityAlerts()
+void storage_checkCapacityAlerts(bool refresh)
 {
-    storage_updateHealthMetrics();
+    if (refresh)
+        storage_updateHealthMetrics();
 
     extern StorageHealthMetrics g_storageHealthMetrics;
 
@@ -1607,24 +1416,12 @@ void storage_checkCapacityAlerts()
 
 bool isRecordingModePsram()
 {
-    // If recordToSdCard is false, always use PSRAM
-    if (!appSettings.sdCard.recordToSdCard)
-    {
-        return true;
-    }
-    // If recordToSdCard is true, use SD card if available, otherwise PSRAM (fallback)
-    return !isStorageModeSdCard();
+    return g_sdOwner != SdOwner::Recording;
 }
 
 bool isRecordingModeSdCard()
 {
-    // If recordToSdCard is false, never use SD card
-    if (!appSettings.sdCard.recordToSdCard)
-    {
-        return false;
-    }
-    // If recordToSdCard is true, use SD card if available
-    return isStorageModeSdCard();
+    return appSettings.sdCard.useSdCard && appSettings.sdCard.recordToSdCard && isStorageModeSdCard();
 }
 
 bool hasSdCardRecordingError()
@@ -2575,9 +2372,17 @@ bool inbox_parseWavBasenameUtcEpoch(const String &basename, time_t &outUtc)
         return false;
     }
     String base = basename.substring(0, basename.length() - 4);
-    if (base.length() != 19)
+    // A timestamp may have a numeric collision suffix. The fallback
+    // date is never valid UTC, including files left by earlier boots.
+    if (base.length() < 19 || base.startsWith("1970-")) return false;
+    if (base.length() > 19)
     {
-        return false;
+        if (base.charAt(19) != '_' || base.length() == 20) return false;
+        for (size_t i = 20; i < base.length(); ++i)
+        {
+            const char c = base.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
     }
     if (base.charAt(4) != '-' || base.charAt(7) != '-' || base.charAt(10) != '-' || base.charAt(13) != '-' ||
         base.charAt(16) != '-')
@@ -2676,9 +2481,12 @@ static bool recordings_summaryPathForInboxWav(const String &inboxWavPath, char *
     return true;
 }
 
+// Byte offset into the fallback catalog. Never walk previous boots' records.
+static std::atomic<uint32_t> firstUnsyncedSummary{UINT32_MAX};
+
 bool recordings_appendSummaryLine(const RecordingsSummaryLine &line)
 {
-    if (!isStorageModeSdCard() || !isRecordingModeSdCard() || line.inboxPath.isEmpty())
+    if (!isStorageModeSdCard() || line.inboxPath.isEmpty())
     {
         return false;
     }
@@ -2725,10 +2533,64 @@ bool recordings_appendSummaryLine(const RecordingsSummaryLine &line)
         logErrorf("[Recordings] Failed to open summary for append: %s\n", summaryPath);
         return false;
     }
-    serializeJson(doc, f);
-    f.println();
+    const size_t expected = measureJson(doc);
+    const size_t written = serializeJson(doc, f);
+    const size_t lineBreak = f.println();
+    const bool ok = written == expected && lineBreak == 2;
+    if (ok && line.pendingPath.startsWith("/pending/1970/") && firstUnsyncedSummary == UINT32_MAX)
+    {
+        f.flush();
+        const size_t end = f.size();
+        if (end >= written + lineBreak) firstUnsyncedSummary = end - written - lineBreak;
+    }
     f.close();
-    return true;
+    return ok;
+}
+
+// Only NetworkTask migrates completed files. Keep JSONL offsets stable by
+// blanking the old row after the replacement was successfully appended.
+void recordings_correctSummary(const String &source, const String &destination)
+{
+    const uint32_t first = firstUnsyncedSummary;
+    if (first == UINT32_MAX) return;
+    auto file = sd_bus::open("/recordings/1970/01/01/summary.json", "r+");
+    if (!file || !file.seek(first)) return;
+
+    static uint32_t cursor = 0;
+    uint32_t offset = cursor > first ? cursor : first;
+    const size_t limit = file.size();
+    char row[768];
+    while (offset < limit && file.seek(offset))
+    {
+        const size_t n = file.read(reinterpret_cast<uint8_t *>(row), sizeof(row));
+        if (n == 0 || n > sizeof(row)) break;
+        char *end = static_cast<char *>(memchr(row, '\n', n));
+        if (!end) break;
+        *end = 0;
+        const size_t length = end - row;
+        if (strstr(row, source.c_str()))
+        {
+            StaticJsonDocument<1024> doc;
+            if (deserializeJson(doc, row) || source != doc["pendingPath"].as<String>()) break;
+            RecordingsSummaryLine corrected;
+            corrected.pendingPath = destination;
+            if (!pendingWavToPredictedInboxPath(destination, corrected.inboxPath)) break;
+            corrected.durationMs = doc["durationMs"] | 0U;
+            corrected.endReason = doc["endReason"].as<String>();
+            corrected.peakDb = doc["peakDb"] | -120.0f;
+            corrected.sizeBytes = doc["sizeBytes"] | 0ULL;
+            corrected.sampleRate = doc["sampleRate"] | 0U;
+            if (!recordings_appendSummaryLine(corrected) || !file.seek(offset)) break;
+            memset(row, ' ', length);
+            if (file.write(reinterpret_cast<uint8_t *>(row), length) != length) break;
+            if (offset == cursor || (!cursor && offset == first)) cursor = offset + length + 1;
+            file.close();
+            return;
+        }
+        offset += length + 1;
+    }
+    file.close();
+    logWarnf("[Clock] Could not update recording catalog for %s", source.c_str());
 }
 
 void recordings_deleteSummaryForDay(int year, int month, int day)

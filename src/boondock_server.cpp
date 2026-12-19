@@ -134,7 +134,7 @@ namespace
     // Async Web Server and WebSocket for real-time updates
     AsyncWebServer* asyncWebServer = nullptr;
     AsyncWebSocket* ws = nullptr;
-    bool asyncServerActive = false;
+    std::atomic<bool> asyncServerActive{false};
     
     // WebSocket subscription tracking
     struct ClientSubscription {
@@ -334,7 +334,7 @@ namespace
     // independent of boondock_server_loop / WebServerTask jitter. Pinned to core 0 so it shares a
     // core with AsyncTCP (no concurrency between this task and the WS event handler on the same
     // core, which keeps the lock-free clientSubscriptions reads safe).
-    TaskHandle_t liveAudioSenderTaskHandle = nullptr;
+    std::atomic<bool> liveAudioSenderStopped{true};
     std::atomic<bool> liveAudioSenderRunning(false);
 
     static void liveAudioSenderTask(void* /*arg*/)
@@ -361,13 +361,13 @@ namespace
             }
             vTaskDelayUntil(&lastWake, period);
         }
-        liveAudioSenderTaskHandle = nullptr;
+        liveAudioSenderStopped.store(true);
         vTaskDelete(nullptr);
     }
 
     void startLiveAudioSenderTask()
     {
-        if (liveAudioSenderTaskHandle != nullptr) return;
+        liveAudioSenderStopped.store(false);
         liveAudioSenderRunning.store(true, std::memory_order_release);
         BaseType_t r = xTaskCreatePinnedToCore(
             liveAudioSenderTask,
@@ -375,12 +375,12 @@ namespace
             4096,
             nullptr,
             2,   // same priority as WebServer/RecordTask
-            &liveAudioSenderTaskHandle,
+            nullptr,
             0);  // pin to core 0 (with AsyncTCP / lwIP)
         if (r != pdPASS)
         {
             liveAudioSenderRunning.store(false, std::memory_order_release);
-            liveAudioSenderTaskHandle = nullptr;
+            liveAudioSenderStopped.store(true);
             logErrorf("[LiveAudio] Failed to create LiveAudioTx task\n");
         }
         else
@@ -392,7 +392,6 @@ namespace
 
     void stopLiveAudioSenderTask()
     {
-        if (liveAudioSenderTaskHandle == nullptr) return;
         liveAudioSenderRunning.store(false, std::memory_order_release);
         // Task will self-delete on its next loop iteration; do not join here to avoid blocking
         // the caller (which may itself be a high-priority task tearing the web server down).
@@ -416,7 +415,7 @@ namespace
             liveAudioSamplesSentTotal = liveAudioSamplesWritten.load(std::memory_order_acquire);
         }
         hadLiveAudioSubscriber = hasSubscriber;
-        recorder_setLiveAudioFeedEnabled(hasSubscriber);
+        recorder_setLiveAudioFeedEnabled(asyncServerActive && hasSubscriber);
     }
     
     // Client connection tracking
@@ -1047,6 +1046,7 @@ static void serviceSetupAP()
 
 // Forward declarations for main web server handlers
 static void setupMainWebServer();
+static void initDashboardWebSocket();
 static void handleMainSPA();
 static void handleMainCSS();
 static void handleMainJS();
@@ -4020,26 +4020,89 @@ static void setupMainWebServer()
     mainServerActive = true;
     logInfof("[Dashboard] Listening at http://%s/", WiFi.localIP().toString().c_str());
     
-    // Setup Async Web Server for WebSocket support
+    initDashboardWebSocket();
+    ws->enable(true);
+    asyncWebServer->begin();
+    asyncServerActive = true;
+
+    // Initialize live audio PSRAM buffer
+    if (liveAudioPsramBuffer == nullptr)
+    {
+        liveAudioPsramBuffer = (int16_t*)heap_caps_malloc(LIVE_AUDIO_BUFFER_BYTES, MALLOC_CAP_SPIRAM);
+        if (liveAudioPsramBuffer == nullptr)
+        {
+            logErrorf("[LiveAudio] Failed to allocate PSRAM buffer for live audio streaming");
+        }
+        else
+        {
+            memset(liveAudioPsramBuffer, 0, LIVE_AUDIO_BUFFER_BYTES);
+            liveAudioSamplesWritten.store(0, std::memory_order_release);
+            liveAudioSamplesSentTotal = 0;
+            liveAudioPushSequence = 0;
+            liveAudioBufferFilled = 0;
+            liveAudioBufferReady = false;
+            logDebugf("[LiveAudio] Allocated %zu bytes PSRAM buffer for live audio streaming\n", LIVE_AUDIO_BUFFER_BYTES);
+        }
+    }
+
+    // Start the dedicated live-audio sender task now that the WebSocket and ring are ready.
+    startLiveAudioSenderTask();
+
+    // Set up live audio callback in recorder
+    recorder_setLiveAudioCallback([](const int16_t* samples, size_t sampleCount) {
+        if (liveAudioPsramBuffer == nullptr || samples == nullptr || sampleCount == 0)
+        {
+            return;
+        }
+
+        // Add samples to ring buffer (monotonic index for delta send correctness)
+        for (size_t i = 0; i < sampleCount; i++)
+        {
+            const uint32_t w = liveAudioSamplesWritten.fetch_add(1, std::memory_order_relaxed);
+            const size_t ringIdx = static_cast<size_t>(w % LIVE_AUDIO_BUFFER_SAMPLES);
+            liveAudioPsramBuffer[ringIdx] = samples[i];
+
+            if (liveAudioBufferFilled < LIVE_AUDIO_BUFFER_SAMPLES)
+            {
+                liveAudioBufferFilled++;
+            }
+        }
+
+        // Mark buffer as ready when we have 1 second of data
+        if (liveAudioBufferFilled >= LIVE_AUDIO_BUFFER_SAMPLES && !liveAudioBufferReady)
+        {
+            liveAudioBufferReady = true;
+            logDebugf("[LiveAudio] Buffer ready: %zu samples filled\n", liveAudioBufferFilled);
+        }
+
+        // Log periodically to verify callback is being called
+        static unsigned long lastCallbackLog = 0;
+        unsigned long now = millis();
+        if (now - lastCallbackLog >= 5000) // Log every 5 seconds
+        {
+            lastCallbackLog = now;
+        }
+    });
+
+    logDebugf("[WebSocket] WebSocket server started on port 81\n");
+}
+
+// Keep the handler alive across listener restarts so closing clients can
+// finish their asynchronous disconnect callbacks.
+static void initDashboardWebSocket()
+{
     if (asyncWebServer != nullptr)
-    {
-        asyncWebServer->end();
-        delete asyncWebServer;
-    }
-    if (ws != nullptr)
-    {
-        delete ws;
-    }
-    
+        return;
+
     asyncWebServer = new AsyncWebServer(81); // Use port 81 to avoid conflict with main server
     ws = new AsyncWebSocket("/ws");
-    
+
     // WebSocket event handler
-    ws->onEvent([](AsyncWebSocket *server, AsyncWebSocketClient *client, 
+    ws->onEvent([](AsyncWebSocket *server, AsyncWebSocketClient *client,
                    AwsEventType type, void *arg, uint8_t *data, size_t len) {
         if (type == WS_EVT_CONNECT)
         {
-            logDebugf("[WebSocket] Client #%u connected from %s\n", 
+            logDebugf("[WebSocket] Client #%u connected from %s\n",
                      client->id(), client->remoteIP().toString().c_str());
             markClientActivity();
         }
@@ -4056,7 +4119,7 @@ static void setupMainWebServer()
             );
             syncRecorderLiveAudioFeed();
         }
-        else if (type == WS_EVT_DATA)
+        else if (type == WS_EVT_DATA && asyncServerActive)
         {
             // Parse incoming message (JSON subscription request)
             AwsFrameInfo *info = (AwsFrameInfo*)arg;
@@ -4069,7 +4132,7 @@ static void setupMainWebServer()
                 {
                     message += (char)data[i];
                 }
-                
+
                 // Parse JSON
                 DynamicJsonDocument doc(256);
                 DeserializationError error = deserializeJson(doc, message);
@@ -4077,7 +4140,7 @@ static void setupMainWebServer()
                 {
                     String action = doc["action"].as<String>();
                     String page = doc["page"].as<String>();
-                    
+
                     if (action == "subscribe")
                     {
                         // WebSocket is only for audio graph and live audio.
@@ -4101,7 +4164,7 @@ static void setupMainWebServer()
                             sub.lastUpdate = millis();
                             clientSubscriptions.push_back(sub);
                         }
-                        logDebugf("[WebSocket] Client #%u subscribed to %s\n", 
+                        logDebugf("[WebSocket] Client #%u subscribed to %s\n",
                                  client->id(), page.c_str());
                         markClientActivity();
                         syncRecorderLiveAudioFeed();
@@ -4116,7 +4179,7 @@ static void setupMainWebServer()
                                 }),
                             clientSubscriptions.end()
                         );
-                        logDebugf("[WebSocket] Client #%u unsubscribed from %s\n", 
+                        logDebugf("[WebSocket] Client #%u unsubscribed from %s\n",
                                  client->id(), page.c_str());
                         syncRecorderLiveAudioFeed();
                     }
@@ -4124,71 +4187,8 @@ static void setupMainWebServer()
             }
         }
     });
-    
+
     asyncWebServer->addHandler(ws);
-    asyncWebServer->begin();
-    asyncServerActive = true;
-    
-    // Initialize live audio PSRAM buffer
-    if (liveAudioPsramBuffer == nullptr)
-    {
-        liveAudioPsramBuffer = (int16_t*)heap_caps_malloc(LIVE_AUDIO_BUFFER_BYTES, MALLOC_CAP_SPIRAM);
-        if (liveAudioPsramBuffer == nullptr)
-        {
-            logErrorf("[LiveAudio] Failed to allocate PSRAM buffer for live audio streaming");
-        }
-        else
-        {
-            memset(liveAudioPsramBuffer, 0, LIVE_AUDIO_BUFFER_BYTES);
-            liveAudioSamplesWritten.store(0, std::memory_order_release);
-            liveAudioSamplesSentTotal = 0;
-            liveAudioPushSequence = 0;
-            liveAudioBufferFilled = 0;
-            liveAudioBufferReady = false;
-            logDebugf("[LiveAudio] Allocated %zu bytes PSRAM buffer for live audio streaming\n", LIVE_AUDIO_BUFFER_BYTES);
-        }
-    }
-
-    // Start the dedicated live-audio sender task now that the WebSocket and ring are ready.
-    startLiveAudioSenderTask();
-    
-    // Set up live audio callback in recorder
-    recorder_setLiveAudioCallback([](const int16_t* samples, size_t sampleCount) {
-        if (liveAudioPsramBuffer == nullptr || samples == nullptr || sampleCount == 0)
-        {
-            return;
-        }
-        
-        // Add samples to ring buffer (monotonic index for delta send correctness)
-        for (size_t i = 0; i < sampleCount; i++)
-        {
-            const uint32_t w = liveAudioSamplesWritten.fetch_add(1, std::memory_order_relaxed);
-            const size_t ringIdx = static_cast<size_t>(w % LIVE_AUDIO_BUFFER_SAMPLES);
-            liveAudioPsramBuffer[ringIdx] = samples[i];
-
-            if (liveAudioBufferFilled < LIVE_AUDIO_BUFFER_SAMPLES)
-            {
-                liveAudioBufferFilled++;
-            }
-        }
-        
-        // Mark buffer as ready when we have 1 second of data
-        if (liveAudioBufferFilled >= LIVE_AUDIO_BUFFER_SAMPLES && !liveAudioBufferReady)
-        {
-            liveAudioBufferReady = true;
-            logDebugf("[LiveAudio] Buffer ready: %zu samples filled\n", liveAudioBufferFilled);
-        }
-        
-        // Log periodically to verify callback is being called
-        static unsigned long lastCallbackLog = 0;
-        unsigned long now = millis();
-        if (now - lastCallbackLog >= 5000) // Log every 5 seconds
-        {
-            lastCallbackLog = now;
-        }
-    });
-    
-    logDebugf("[WebSocket] WebSocket server started on port 81\n");
 }
 
 void boondock_server_startMainMode()
@@ -4198,15 +4198,10 @@ void boondock_server_startMainMode()
         return; // Already started
     }
     
-    if (WiFi.status() != WL_CONNECTED)
+    if (!appSettings.webserverEnabled || boondock_server_isAPModeActive() ||
+        WiFi.status() != WL_CONNECTED || !liveAudioSenderStopped.load())
     {
-        return; // Only start when WiFi is connected
-    }
-    
-    // Check if webserver is enabled (AP mode always enables webserver, checked in webServerTask)
-    if (!appSettings.webserverEnabled)
-    {
-        return; // Webserver disabled by user setting
+        return;
     }
     
     static bool attempted = false;
@@ -4259,7 +4254,7 @@ void boondock_server_loop()
     
     // Use one mode snapshot so the two HTTP listeners never contend for port 80.
     const bool setupActive = apModeActive.load();
-    if (!setupActive && WiFi.status() == WL_CONNECTED)
+    if (!setupActive && appSettings.webserverEnabled && WiFi.status() == WL_CONNECTED)
     {
         if (!mainServerActive)
         {
@@ -4274,7 +4269,7 @@ void boondock_server_loop()
     }
     else if (mainServerActive)
     {
-        // WiFi disconnected or AP mode activated, stop main server
+        // Stop the dashboard before the setup server can claim port 80.
         if (mainWebServer != nullptr)
         {
             mainWebServer->stop();
@@ -4283,23 +4278,13 @@ void boondock_server_loop()
         }
         mainServerActive = false;
         
-        // Clean up async WebSocket server
-        if (asyncServerActive)
+        if (asyncServerActive.exchange(false))
         {
             stopLiveAudioSenderTask();
-            if (asyncWebServer != nullptr)
-            {
-                asyncWebServer->end();
-                delete asyncWebServer;
-                asyncWebServer = nullptr;
-            }
-            if (ws != nullptr)
-            {
-                delete ws;
-                ws = nullptr;
-            }
-            clientSubscriptions.clear();
-            asyncServerActive = false;
+            ws->enable(false);
+            asyncWebServer->end();
+            ws->closeAll();
+            recorder_setLiveAudioFeedEnabled(false);
         }
         // Reset activity tracking when server stops
         lastClientActivityMs = 0;

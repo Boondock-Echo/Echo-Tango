@@ -78,7 +78,7 @@ String getApiAuthToken();
 // Returns a complete HTTP Authorization header for the current API token, or an
 // empty string before the events API has supplied one. Includes the trailing CRLF.
 String getApiAuthorizationHeader();
-String formatIsoTimestamp(time_t epochSeconds, unsigned long recordedAtMs);
+String formatIsoTimestamp(time_t epochSeconds, uint64_t recordedAtMs);
 String formatIsoTimestampWithMs(time_t epochSeconds, unsigned long recordedAtMs);
 String getFormattedTimeWithTimezone(); // Returns "HH:MM:SS" with timezone offset applied
 size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int16_t *destination, size_t destinationSamples);
@@ -87,8 +87,11 @@ size_t splitAudioBufferForRecording(const int16_t *source, size_t byteCount, int
 extern uint8_t g_effectiveRecordInputChannel;
 void syncEffectiveRecordInputChannelFromAppSettings();
 #endif
-String createRecordingPath();
-bool ensureStorage();
+bool storage_begin(); // Setup only, before tasks start.
+bool ensureStorage(); // Cached availability. Never mounts on the caller's task.
+void storage_service(); // MaintenanceTask owns runtime mount changes.
+void storage_beginClip();
+void storage_endClip();
 
 // Storage mode functions
 StorageMode getStorageMode();
@@ -96,9 +99,7 @@ bool isStorageModePsram();
 bool isStorageModeSdCard();
 bool isSdCardPermanentlyDisabled(); // Returns true if SD card failed at startup and is disabled until reboot
 void storage_permanentlyDisableSdCard(); // Permanently disable SD card until reboot
-void storage_revaluateMode(); // Force re-evaluation of storage mode based on current settings (call when SD card settings change)
-
-// Recording storage mode functions (based on settings, not just what's mounted)
+// A clip keeps its destination through finalization, even when settings change.
 bool isRecordingModePsram();
 bool isRecordingModeSdCard();
 bool hasSdCardRecordingError(); // Returns true if recordToSdCard is enabled but SD card is not available
@@ -108,9 +109,12 @@ bool hasSdCardRecordingError(); // Returns true if recordToSdCard is enabled but
 // Log file path helpers
 String getLatestLogPath(); // Get path to today's (latest) log file
 
-// Timestamp recalculation functions
-time_t calculateEpochFromMillis(unsigned long recordedAtMs);
-bool renameRecordingFile(const String &oldPath, time_t correctedEpoch, unsigned long recordedAtMs);
+// Uptime values passed here must belong to this boot.
+uint64_t recordingUptimeMs();
+time_t calculateEpochFromMillis(uint64_t recordedAtMs);
+String recordingBasename(time_t epoch, uint64_t startMs, bool suffix = false);
+String pendingRecordingPath(const String &basename);
+void recordings_correctSummary(const String &source, const String &destination);
 
 // Device ID (MAC address) functions
 const String &getDeviceId(); // Returns 12-digit uppercase MAC address without colons
@@ -126,9 +130,8 @@ void storage_switchToPsramOnFailure(); // Switch to PSRAM when SD write fails at
 void storage_recordReadError(); // Record a storage read error
 void storage_handleRuntimeSdCardFailure(); // Handle SD card runtime failure retry and reboot logic (call from maintenance task)
 uint32_t storage_cleanupOldUploadedFiles(uint32_t maxAgeDays); // Cleanup old uploaded marker files (returns count deleted)
-void storage_checkCapacityAlerts(); // Check storage capacity and log alerts if thresholds exceeded
+void storage_checkCapacityAlerts(bool refresh = true); // Check storage capacity and log alerts if thresholds exceeded
 uint32_t storage_cleanupCorruptedFiles(); // Auto-cleanup corrupted or incomplete files (returns count deleted)
-bool storage_retryMount(); // Auto-retry storage mount with exponential backoff (returns true if mounted)
 // storage_scanLast7DaysForMissingUploads removed - using filesystem-based queue
 bool storage_deleteOldestFolderIfNeeded(); // Delete oldest folder if SD card >80% full (returns true if deleted)
 bool storage_createDayIndexFile(int year, int month, int day); // Create index file for a completed day folder (returns true if created)

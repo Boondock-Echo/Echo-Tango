@@ -46,7 +46,8 @@ namespace
     sd_bus::SdFile currentRecordingFile;
     bool isRecording = false;
     bool isSampleRecording = false;
-    unsigned long recordingStartMs = 0;
+    uint64_t recordingStartMs = 0;
+    bool psramNameSuffix = false;
     unsigned long lastSoundMs = 0;
     time_t recordingStartEpoch = 0;
     size_t recordedBytes = 0;
@@ -79,9 +80,16 @@ namespace
     uint64_t sessionTotalDurationMs = 0;
     int sessionUploadedCount = 0;
     int sessionErrorCount = 0;
-    time_t sessionStartEpoch = 0;
+    // Publish a consistent snapshot without holding sessionLock during I/O.
+    uint64_t activeStartMs = 0;
+    size_t activeBytes = 0;
+    bool activeClip = false;
+    uint32_t sessionUtcDay = 0;
+    portMUX_TYPE sessionLock = portMUX_INITIALIZER_UNLOCKED;
     
     // Last recording tracking
+    portMUX_TYPE lastRecordingLock = portMUX_INITIALIZER_UNLOCKED;
+    uint64_t lastRecordingStartMs = UINT64_MAX;
     time_t lastRecordingEpoch = 0;
     uint32_t lastRecordingDurationMs = 0;
     
@@ -100,6 +108,31 @@ namespace
     float currentDynamicRangeUtil = 0.0f;
     int16_t maxPeakSample = 0;
     float maxDynamicRangeUtil = 0.0f;
+
+    // Called with sessionLock held. The first valid UTC date anchors the
+    // current session, including recordings made before clock sync.
+    void updateSessionDay(time_t now)
+    {
+        if (!isEpochValid(now)) return;
+        const uint32_t day = static_cast<uint32_t>(now / 86400);
+        if (day == sessionUtcDay) return;
+        const bool firstSync = sessionUtcDay == 0;
+        sessionUtcDay = day;
+        if (firstSync) return;
+
+        sessionRecordingCount = 0;
+        sessionTotalDurationMs = 0;
+        sessionUploadedCount = 0;
+        sessionErrorCount = 0;
+        minAudioLevel = 100.0f;
+        maxAudioLevel = 0.0f;
+        minAudioDb = 0.0f;
+        maxAudioDb = -120.0f;
+        audioLevelSum = 0.0f;
+        audioLevelSampleCount = 0;
+        maxPeakSample = 0;
+        maxDynamicRangeUtil = 0.0f;
+    }
 
     constexpr size_t kCodecGainLevelCount = 10;
     constexpr int8_t kCodecGainDbValues[kCodecGainLevelCount] = {-1, 0, 3, 6, 9, 12, 15, 18, 21, 24};
@@ -801,7 +834,7 @@ namespace
     size_t preRecordRingCount = 0;
 
     void appendAudioSamples(const int16_t *samples, size_t byteCount);
-    void finalizeRecording(bool upload, const char *endReason);
+    void finalizeRecording(bool upload, const char *endReason, bool finishSdFile = true);
 
     bool ensurePreRecordBuffers()
     {
@@ -896,9 +929,22 @@ namespace
         return available;
     }
 
-    uint32_t appendPreRecordAudio()
+    // Both destinations count pre-record and live PCM toward the clip limit.
+    size_t recordingSampleLimit()
     {
-        if (!currentRecordingFile)
+        if (psramRecordingBuffer != nullptr)
+        {
+            return psramRecordingCapacity > sizeof(WaveHeader)
+                       ? (psramRecordingCapacity - sizeof(WaveHeader)) / sizeof(int16_t)
+                       : 0;
+        }
+        return static_cast<size_t>(uint64_t(appSettings.audio.sampleRate) *
+                                   appSettings.audio.maxRecordingMs / 1000ULL);
+    }
+
+    uint32_t appendPreRecordAudio(size_t historyLimit)
+    {
+        if (psramRecordingBuffer == nullptr && !currentRecordingFile)
         {
             return 0;
         }
@@ -920,7 +966,14 @@ namespace
             return 0;
         }
 
-        requestedSamples = std::min(requestedSamples, kPreRecordBufferSamples);
+        // Leave room for new audio even if pre-record exceeds the clip limit.
+        const size_t limit = recordingSampleLimit();
+        if (limit <= kMonoBufferSamples)
+        {
+            return 0;
+        }
+        requestedSamples = std::min(requestedSamples, limit - kMonoBufferSamples);
+        requestedSamples = std::min(requestedSamples, historyLimit);
         const size_t samplesToCopy = std::min(preRecordRingCount, requestedSamples);
         if (samplesToCopy == 0)
         {
@@ -979,77 +1032,27 @@ namespace
 
     void appendAudioSamples(const int16_t *samples, size_t byteCount)
     {
-        // Check if storage mode switched from SD to PSRAM during recording
-        if (isRecording && currentRecordingFile && isStorageModePsram())
+        // Keep writing to the active clip's buffer even if SD remounts.
+        if (psramRecordingBuffer != nullptr)
         {
-            logWarnf("[Record] Storage mode switched to PSRAM - stopping current SD recording");
-            logDebugf("[Record] Storage mode switch detected (from SD to PSRAM, recorded_bytes: %zu)", 
-                      recordedBytes);
-            currentRecordingFile.close();
-            currentRecordingFile = File();
-            finalizeRecording(false, "storage_mode_switch");
+            const size_t bytesToCopy = std::min(byteCount, psramRecordingCapacity - psramRecordingOffset);
+            memcpy(psramRecordingBuffer + psramRecordingOffset, samples, bytesToCopy);
+            psramRecordingOffset += bytesToCopy;
+            recordedBytes += bytesToCopy;
             return;
         }
 
-        // If recording but no PSRAM buffer and in PSRAM mode, allocate it
-        if (isRecording && isRecordingModePsram() && psramRecordingBuffer == nullptr)
+        if (!isStorageModeSdCard())
         {
-            uint32_t maxRecordingMs = std::min(appSettings.audio.maxRecordingMs, kPsramMaxRecordingMs);
-            size_t maxBytes = (appSettings.audio.sampleRate * sizeof(int16_t) * maxRecordingMs) / 1000;
-            maxBytes = std::min(maxBytes, kPsramRecordingMaxBytes);
-            size_t allocSize = sizeof(WaveHeader) + maxBytes;
-            psramRecordingBuffer = static_cast<uint8_t*>(heap_caps_malloc(allocSize, MALLOC_CAP_SPIRAM));
-            if (psramRecordingBuffer != nullptr)
-            {
-                psramRecordingCapacity = maxBytes + sizeof(WaveHeader);
-                logDebugf("[Record] PSRAM buffer allocated after mode switch (size: %zu bytes)", 
-                          psramRecordingCapacity);
-                psramRecordingOffset = sizeof(WaveHeader);
-                currentRecordingPath = "PSRAM";
-                recordedBytes = 0;
-            }
-            else
-            {
-                logErrorf("[Record] Failed to allocate PSRAM buffer after mode switch");
-                finalizeRecording(false, "psram_alloc_failed");
-                return;
-            }
-        }
-        
-        // PSRAM mode - write to PSRAM buffer
-        if (isRecordingModePsram())
-        {
-            if (psramRecordingBuffer == nullptr)
-            {
-                return;
-            }
-            
-            // Check if we have space
-            if (psramRecordingOffset + byteCount > psramRecordingCapacity)
-            {
-                // Buffer full - truncate
-                size_t available = psramRecordingCapacity - psramRecordingOffset;
-                if (available > 0)
-                {
-                    memcpy(psramRecordingBuffer + psramRecordingOffset, samples, available);
-                    psramRecordingOffset += available;
-                    recordedBytes += available;
-                }
-                return;
-            }
-            
-            memcpy(psramRecordingBuffer + psramRecordingOffset, samples, byteCount);
-            psramRecordingOffset += byteCount;
-            recordedBytes += byteCount;
+            finalizeRecording(false, "storage_mode_switch", false);
             return;
         }
-        
-        // SD card mode - write once; on failure finalize this recording and switch to PSRAM (avoids corrupt retry)
         if (!currentRecordingFile)
         {
+            finalizeRecording(false, "sd_invalid_handle", false);
             return;
         }
-        
+
         size_t written = currentRecordingFile.write(reinterpret_cast<const uint8_t *>(samples), byteCount);
         if (written == byteCount)
         {
@@ -1065,56 +1068,37 @@ namespace
             }
             return;
         }
-        
-        // Partial or failed write: count what was written, then finalize (header + close + rename) and switch to PSRAM
-        if (written > 0)
-        {
-            recordedBytes += written;
-            logDebugf("[Record] Audio write partial (written: %zu/%zu bytes), finalizing recording", written, byteCount);
-        }
-        else
-        {
-            logDebugf("[Record] Audio write failed (0 bytes), finalizing recording");
-        }
-        storage_recordWriteError();
-        // Finalize so the .tmp gets valid WAV header, close and rename; do not enqueue for upload (incomplete)
-        finalizeRecording(false, "sd_write_failure");
-        // Switch to PSRAM so subsequent recordings use PSRAM until SD is remounted
-        storage_switchToPsramOnFailure();
+
+        // Leave the incomplete .tmp unpublished and switch future clips to PSRAM.
+        recordedBytes += written;
+        finalizeRecording(false, "sd_write_failure", false);
     }
 
-    // Create recording path under /pending/YYYY/MM/DD/ (same layout as inbox) with .tmp extension.
-    // Files use .tmp while being written, renamed to .wav in the same folder when complete.
-    String createPendingRecordingPath()
+    // The working file may open before time sync or before pre-record has
+    // been written. Choose its final name only after both are accounted for.
+    String createPendingRecordingPath(uint64_t triggerMs)
     {
-        time_t now = 0;
-        time(&now);
-        
-        if (isEpochValid(now))
-        {
-            struct tm timeinfo;
-            gmtime_r(&now, &timeinfo);
-            char path[96];
-            strftime(path, sizeof(path), "/pending/%Y/%m/%d/%Y-%m-%d-%H-%M-%S.tmp", &timeinfo);
-            return String(path);
-        }
-        else
-        {
-            // No valid clock: fixed tree + unique millis suffix in filename (still parseable for inbox move)
-            char path[96];
-            snprintf(path, sizeof(path), "/pending/1970/01/01/1970-01-01-00-00-00_%lu.tmp",
-                     static_cast<unsigned long>(millis()));
-            return String(path);
-        }
+        String path = pendingRecordingPath(recordingBasename(calculateEpochFromMillis(triggerMs), triggerMs));
+        if (path.endsWith(".wav")) path.replace(".wav", ".tmp");
+        return path;
     }
 
-    void finalizeRecording(bool upload, const char *endReason)
+    void finalizeRecording(bool upload, const char *endReason, bool finishSdFile)
     {
         if (!isRecording)
         {
             return;
         }
 
+        if (!isEpochValid(recordingStartEpoch))
+        {
+            recordingStartEpoch = calculateEpochFromMillis(recordingStartMs);
+        }
+        const bool inPsram = psramRecordingBuffer != nullptr;
+        if (inPsram && isEpochValid(recordingStartEpoch))
+        {
+            psramNameSuffix = recordingStartEpoch == recorder_getLastRecordingEpoch();
+        }
         String finishedRecordingPath = currentRecordingPath;
         uint32_t durationMs = 0;
         if (recordedBytes > 0 && appSettings.audio.sampleRate > 0)
@@ -1128,10 +1112,41 @@ namespace
         logDebugf("[Record] Finalizing recording (upload: %d, reason: %s, bytes: %zu, duration: %ums)", 
                   upload, stopReason, recordedBytes, durationMs);
 
-        // PSRAM mode - finalize recording to PSRAM queue
-        if (isRecordingModePsram())
+        // Commit a WAV only after its final header was written successfully.
+        bool sdClipFailed = false;
+        if (!inPsram)
         {
-            if (psramRecordingBuffer != nullptr && recordedBytes > 0)
+            if (!finishSdFile || !currentRecordingFile)
+            {
+                sdClipFailed = true;
+                if (finishSdFile)
+                    stopReason = "sd_invalid_handle";
+            }
+            else
+            {
+                const WaveHeader header = makeWaveHeader(recordedBytes, appSettings.audio.sampleRate);
+                sdClipFailed = !currentRecordingFile.seek(0) ||
+                    currentRecordingFile.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header)) != sizeof(header);
+                if (sdClipFailed)
+                    stopReason = "sd_write_failure";
+                else
+                    currentRecordingFile.flush();
+            }
+            currentRecordingFile.close();
+        }
+        if (sdClipFailed)
+        {
+            upload = false;
+            if (isStorageModeSdCard())
+            {
+                storage_recordWriteError();
+                // Publish the failure before releasing the recorder's SD ownership.
+                storage_switchToPsramOnFailure();
+            }
+        }
+        else if (inPsram)
+        {
+            if (recordedBytes > 0)
             {
                 // Check if file should be discarded (too small)
                 bool discard = upload && appSettings.audio.discardSmallFilesEnabled && 
@@ -1154,7 +1169,7 @@ namespace
                     logDebugf("[Record] Adding to PSRAM queue (available_slots: %u, total_size: %zu)", 
                               psramQueue_getAvailableSlots(), totalSize);
                     if (!psramQueue_addRecording(psramRecordingBuffer, totalSize, durationMs, 
-                                                  currentRecordingMaxDb, recordingStartEpoch, recordingStartMs))
+                                                  currentRecordingMaxDb, recordingStartEpoch, recordingStartMs, psramNameSuffix))
                     {
                         // Queue full - free the buffer
                         logErrorf("[Record] PSRAM audio dropped without uploading due to queue being full (discarding recording)");
@@ -1170,39 +1185,31 @@ namespace
                                   static_cast<unsigned>(queueSize));
                     }
                 }
-                
-                psramRecordingBuffer = nullptr;
-                psramRecordingCapacity = 0;
-                psramRecordingOffset = 0;
             }
-            
-            finishedRecordingPath = "PSRAM";
+            else
+            {
+                psramPool_return(psramRecordingBuffer);
+            }
+            psramRecordingBuffer = nullptr;
+            psramRecordingCapacity = 0;
+            psramRecordingOffset = 0;
+
+            finishedRecordingPath = recordingBasename(recordingStartEpoch, recordingStartMs, psramNameSuffix);
         }
         else
         {
-            // SD card mode - Write WAV header and close file; serialize /pending rename/remove
-            if (currentRecordingFile)
-            {
-                const WaveHeader header = makeWaveHeader(recordedBytes, appSettings.audio.sampleRate);
-                currentRecordingFile.seek(0);
-                currentRecordingFile.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header));
-                currentRecordingFile.flush();
-                currentRecordingFile.close();
-            }
             bool discardedSmallFile = false;
             bool renameToWavOk = !finishedRecordingPath.endsWith(".tmp");
             if (finishedRecordingPath.endsWith(".tmp"))
             {
-                const String wavPath = finishedRecordingPath.substring(0, finishedRecordingPath.length() - 4) + ".wav";
-                logDebugf("[Record] Renaming file from .tmp to .wav: %s -> %s",
-                          finishedRecordingPath.c_str(), wavPath.c_str());
                 constexpr int kRenameLockAttempts = 3;
                 constexpr uint32_t kRenameRetryDelayMs = 100;
                 for (int attempt = 0; attempt < kRenameLockAttempts && !renameToWavOk; ++attempt)
                 {
                     if (uploadQueue_lockPendingDir(3000))
                     {
-                        if (sd_bus::rename(finishedRecordingPath, wavPath))
+                        const String wavPath = pendingRecordingTarget(recordingStartEpoch, recordingStartMs);
+                        if (!wavPath.isEmpty() && sd_bus::rename(finishedRecordingPath, wavPath))
                         {
                             finishedRecordingPath = wavPath;
                             renameToWavOk = true;
@@ -1251,24 +1258,10 @@ namespace
                     logErrorf("[Record] Failed to lock /pending directory for small-file discard\n");
                 }
             }
-            if (upload && !finishedRecordingPath.isEmpty() && !discardedSmallFile && renameToWavOk &&
-                finishedRecordingPath.startsWith("/pending/") && finishedRecordingPath.endsWith(".wav"))
-            {
-                // Persist basename on that day's SD upload_list (never enqueue .tmp)
-                if (!uploadList_addPending(finishedRecordingPath.c_str()))
-                {
-                    logWarnf("[Record] Failed to add recording to day upload_list: %s", finishedRecordingPath.c_str());
-                }
-            }
-            else if (upload && finishedRecordingPath.endsWith(".tmp"))
-            {
-                logWarnf("[Record] Leaving .tmp on SD (rename failed); not enqueued for upload: %s",
-                         finishedRecordingPath.c_str());
-            }
-            // Append /recordings/.../summary.json — catalog of recordings (predicted inbox path), not tied to upload.
-            // Only when device is configured to record to SD card.
-            if (isRecordingModeSdCard() && !discardedSmallFile && finishedRecordingPath.length() > 0 &&
-                finishedRecordingPath.startsWith("/pending/") && finishedRecordingPath.endsWith(".wav"))
+            // Clock recovery can append to the same daily catalog as RecordTask.
+            const bool saved = !discardedSmallFile && renameToWavOk &&
+                               finishedRecordingPath.startsWith("/pending/") && finishedRecordingPath.endsWith(".wav");
+            if (saved && uploadQueue_lockPendingDir(3000))
             {
                 String predictedInbox;
                 if (pendingWavToPredictedInboxPath(finishedRecordingPath, predictedInbox))
@@ -1285,18 +1278,32 @@ namespace
                     rsl.sampleRate = appSettings.audio.sampleRate;
                     recordings_appendSummaryLine(rsl);
                 }
+#if defined(ECHO)
+                recentAddRecording(finishedRecordingPath, durationMs, recordingStartEpoch);
+#endif
+                uploadQueue_unlockPendingDir();
             }
-            // File stays in /pending; basename is on that day's upload_list for the upload task.
+            else if (saved)
+            {
+                logWarnf("[Record] Catalog lock timed out for %s", finishedRecordingPath.c_str());
+            }
+            // Publish only after the catalog and playback history know the path.
+            if (saved && (upload || !isEpochValid(recordingStartEpoch)))
+            {
+                // Persist basename on that day's SD upload_list (never enqueue .tmp)
+                if (!uploadList_recordFinalized(finishedRecordingPath.c_str(), upload))
+                {
+                    logWarnf("[Record] Failed to add recording to day upload_list: %s", finishedRecordingPath.c_str());
+                }
+            }
+            else if (upload && finishedRecordingPath.endsWith(".tmp"))
+            {
+                logWarnf("[Record] Leaving .tmp on SD (rename failed); not enqueued for upload: %s",
+                         finishedRecordingPath.c_str());
+            }
         }
 
 #if defined(ECHO)
-        // Add to in-memory recent recordings list for SD playback navigation.
-        if (finishedRecordingPath.startsWith("/pending/") && finishedRecordingPath.endsWith(".wav"))
-        {
-            const time_t recordedEpoch = isEpochValid(recordingStartEpoch) ? recordingStartEpoch : calculateEpochFromMillis(recordingStartMs);
-            recentAddRecording(finishedRecordingPath, durationMs, recordedEpoch);
-        }
-
         // Repeater modes (ECHO-only)
         // - Simplex: after recording completes, transmit the recorded message.
         // - Duplex: TX is keyed during live audio; ensure we un-key once recording ends.
@@ -1308,7 +1315,7 @@ namespace
             }
             else
             {
-                if (upload && isStorageModeSdCard() && !finishedRecordingPath.isEmpty())
+                if (upload && !inPsram && isStorageModeSdCard() && finishedRecordingPath.endsWith(".wav"))
                 {
                     ensureRepeaterSimplexQueue();
                     if (g_repeaterSimplexQueue != nullptr)
@@ -1323,14 +1330,30 @@ namespace
         }
 #endif
 
-        // Update session stats
-        sessionRecordingCount++;
-        sessionTotalDurationMs += durationMs;
-        g_healthMetrics.totalRecordedDurationSec += (durationMs / 1000);
-        
-        // Track last recording info
-        lastRecordingEpoch = isEpochValid(recordingStartEpoch) ? recordingStartEpoch : calculateEpochFromMillis(recordingStartMs);
-        lastRecordingDurationMs = durationMs;
+        // Apply a midnight rollover before counting the first clip of the new day.
+        const time_t completedAt = time(nullptr);
+        portENTER_CRITICAL(&sessionLock);
+        updateSessionDay(completedAt);
+        activeClip = false;
+        if (sdClipFailed)
+        {
+            sessionErrorCount++;
+        }
+        else
+        {
+            sessionRecordingCount++;
+            sessionTotalDurationMs += durationMs;
+        }
+        portEXIT_CRITICAL(&sessionLock);
+        if (!sdClipFailed)
+        {
+            g_healthMetrics.totalRecordedDurationSec += durationMs / 1000;
+            portENTER_CRITICAL(&lastRecordingLock);
+            lastRecordingStartMs = recordingStartMs;
+            lastRecordingEpoch = recordingStartEpoch;
+            portEXIT_CRITICAL(&lastRecordingLock);
+            lastRecordingDurationMs = durationMs;
+        }
 
         String summary = "[Record] ?? Stop recording : Audio level = ";
         summary += String(static_cast<double>(currentRecordingMaxDb), 2);
@@ -1349,7 +1372,7 @@ namespace
             endDoc["path"] = finishedRecordingPath;
             if (isEpochValid(recordingStartEpoch))
             {
-                endDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
+                endDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs);
             }
             endDoc["durationMs"] = durationMs;
             endDoc["sample_rate"] = appSettings.audio.sampleRate;
@@ -1372,7 +1395,7 @@ namespace
         terminalDoc["path"] = finishedRecordingPath;
         if (isEpochValid(recordingStartEpoch))
         {
-            terminalDoc["ts"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
+            terminalDoc["ts"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs);
         }
         terminalDoc["dur"] = durationMs;
         terminalDoc["sr"] = appSettings.audio.sampleRate;
@@ -1391,6 +1414,7 @@ namespace
         serialWriteJsonAtomic(terminalJson);
 
         // Cleanup
+        storage_endClip();
         isRecording = false;
         isSampleRecording = false;
         recordedBytes = 0;
@@ -1401,8 +1425,36 @@ namespace
         resetSoundDetection();
     }
 
-    void startRecording(float detectedDb, unsigned long detectedAtMs, bool prependPreRecord = true)
+    // Sample count remains the normal split boundary. Check wall time even
+    // when the codec returns no samples or the capture loop skips a read.
+    void checkRecordingProgress()
     {
+        if (!isRecording) return;
+
+        const uint64_t elapsed = recordingUptimeMs() - recordingStartMs;
+        const uint32_t limit = psramRecordingBuffer != nullptr
+            ? std::min(appSettings.audio.maxRecordingMs, kPsramMaxRecordingMs)
+            : appSettings.audio.maxRecordingMs;
+        constexpr uint32_t graceMs = 1000; // Allow normal buffer and SD flush jitter.
+        if (elapsed >= uint64_t(limit) + graceMs)
+        {
+            logWarnf("[Record] Capture timeout elapsed_ms=%lu limit_ms=%lu bytes=%zu",
+                     static_cast<unsigned long>(elapsed), static_cast<unsigned long>(limit), recordedBytes);
+            finalizeRecording(recordedBytes != 0, "capture_timeout");
+            return;
+        }
+
+        portENTER_CRITICAL(&sessionLock);
+        activeClip = true;
+        activeStartMs = recordingStartMs;
+        activeBytes = recordedBytes;
+        portEXIT_CRITICAL(&sessionLock);
+    }
+
+    void startRecording(float detectedDb, unsigned long detectedAtMs, size_t previousClipSamples = 0)
+    {
+        const uint64_t nowMs = recordingUptimeMs();
+        const uint64_t triggerMs = nowMs - uint32_t(nowMs - detectedAtMs);
         String message = "[Record] 🔴 Start Audio recording : Audio level = ";
         message += String(static_cast<double>(detectedDb), 2);
         message += " dB, Max = ";
@@ -1416,8 +1468,17 @@ namespace
             return;
         }
 
+        // Claim SD ownership before selecting the recording backend.
+        // If SD is unavailable or busy, keep this clip in PSRAM.
+        storage_beginClip();
+        const bool usePsram = isRecordingModePsram();
+        struct ReleaseFailedOpen
+        {
+            ~ReleaseFailedOpen() { if (!isRecording) storage_endClip(); }
+        } releaseFailedOpen;
+
         // PSRAM mode - allocate buffer from PSRAM
-        if (isRecordingModePsram())
+        if (usePsram || isRecordingModePsram())
         {
             logDebugf("[Record] Starting PSRAM recording (max_bytes: %zu, queue_slots: %u)", 
                       (appSettings.audio.sampleRate * sizeof(int16_t) * std::min(appSettings.audio.maxRecordingMs, kPsramMaxRecordingMs)) / 1000,
@@ -1435,13 +1496,7 @@ namespace
             size_t maxBytes = (appSettings.audio.sampleRate * sizeof(int16_t) * maxRecordingMs) / 1000;
             maxBytes = std::min(maxBytes, kPsramRecordingMaxBytes);
 
-            // Take buffer from pool; if pool empty, drop oldest and retry
             psramRecordingBuffer = psramPool_take();
-            while (psramRecordingBuffer == nullptr && psramQueue_getPendingCount() > 0)
-            {
-                psramQueue_dropOldestEntry();
-                psramRecordingBuffer = psramPool_take();
-            }
             if (psramRecordingBuffer == nullptr)
             {
                 logErrorf("[Record] Failed to get PSRAM buffer from pool");
@@ -1451,8 +1506,6 @@ namespace
 
             psramRecordingCapacity = maxBytes + sizeof(WaveHeader);
             psramRecordingOffset = sizeof(WaveHeader); // Leave space for header
-            currentRecordingPath = "PSRAM";
-             
         }
         else
         {
@@ -1485,13 +1538,15 @@ namespace
                     {
                         logErrorf("[Record] Failed to create /pending directory");
                         uploadQueue_unlockPendingDir();
+                        storage_recordWriteError();
+                        storage_switchToPsramOnFailure();
                         return;
                     }
                     logDebugf("[Record] Created /pending directory");
                 }
                 g_sessionPendingRootEnsured = true;
             }
-            currentRecordingPath = createPendingRecordingPath();
+            currentRecordingPath = createPendingRecordingPath(triggerMs);
             {
                 const int ls = currentRecordingPath.lastIndexOf('/');
                 if (ls > 0)
@@ -1503,6 +1558,8 @@ namespace
                         {
                             logErrorf("[Record] Failed to create pending day directory: %s", parentDir.c_str());
                             uploadQueue_unlockPendingDir();
+                            storage_recordWriteError();
+                            storage_switchToPsramOnFailure();
                             return;
                         }
                         g_sessionEnsuredPendingDayDir = parentDir;
@@ -1533,42 +1590,48 @@ namespace
             if (!fileOpened)
             {
                 logErrorf("[Record] Failed to open file for recording");
+                storage_recordWriteError();
+                storage_switchToPsramOnFailure();
                 return;
             }
 
             // Write placeholder header
             const WaveHeader header = makeWaveHeader(0, appSettings.audio.sampleRate);
             const size_t written = currentRecordingFile.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header));
-            currentRecordingFile.flush();
             if (written != sizeof(header))
             {
                 logErrorf("[Record] Failed to write WAV header");
                 currentRecordingFile.close();
                 storage_recordWriteError();
+                storage_switchToPsramOnFailure();
                 return;
             }
+            currentRecordingFile.flush();
             sdRecordingLastFlushMs = millis();
             sdRecordingBytesSinceFlush = 0;
             logDebugf("[Record] WAV header written to file (size: %zu bytes)", sizeof(header));
         }
 
         isRecording = true;
-        recordingStartMs = detectedAtMs;
+        recordingStartMs = triggerMs;
         lastSoundMs = detectedAtMs;
         
-        time(&recordingStartEpoch);
-        if (!isEpochValid(recordingStartEpoch))
-        {
-            recordingStartEpoch = 0;
-        }
+        recordingStartEpoch = calculateEpochFromMillis(recordingStartMs);
         recordedBytes = 0;
         currentRecordingMaxDb = -120.0f;
         currentRecordingMaxDb = std::max(currentRecordingMaxDb, detectedDb);
         currentPreRecordMsApplied = 0;
 
-        if (prependPreRecord)
+        // A new trigger uses the full ring. A split can only repeat samples
+        // that were actually present in the previous clip.
+        const bool prependPreRecord = previousClipSamples == 0;
         {
-            const uint32_t preAppliedMs = appendPreRecordAudio();
+            const size_t historyLimit = prependPreRecord ? kPreRecordBufferSamples : previousClipSamples;
+            const uint32_t preAppliedMs = appendPreRecordAudio(historyLimit);
+            if (!isRecording) // A failed SD write may have finalized the recording.
+            {
+                return;
+            }
             if (preAppliedMs > 0)
             {
                 currentPreRecordMsApplied = preAppliedMs;
@@ -1584,8 +1647,16 @@ namespace
             }
         }
 
+        if (!isRecording) return; // An SD pre-record write may have closed the file.
+        recordingStartEpoch = calculateEpochFromMillis(recordingStartMs);
+        if (psramRecordingBuffer != nullptr)
+        {
+            psramNameSuffix = isEpochValid(recordingStartEpoch) && recordingStartEpoch == recorder_getLastRecordingEpoch();
+            currentRecordingPath = recordingBasename(recordingStartEpoch, recordingStartMs, psramNameSuffix);
+        }
+
         logDebugf("[Record] Recording started successfully (mode: %s, path: %s, pre_record: %ums)", 
-                  isRecordingModePsram() ? "PSRAM" : "SD", 
+                  psramRecordingBuffer != nullptr ? "PSRAM" : "SD",
                   currentRecordingPath.c_str(), 
                   currentPreRecordMsApplied);
 
@@ -1594,7 +1665,7 @@ namespace
         {
             DynamicJsonDocument recDoc(256);
             recDoc["path"] = currentRecordingPath;
-            recDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
+            recDoc["timestamp"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs);
             recDoc["sample_rate"] = appSettings.audio.sampleRate;
             String recJson;
             serializeJson(recDoc, recJson);
@@ -1608,7 +1679,7 @@ namespace
         terminalDoc["ms"] = "[Record] 🟢 Recording started";
         terminalDoc["ev"] = "record_begin";
         terminalDoc["path"] = currentRecordingPath;
-        terminalDoc["ts"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs % 1000);
+        terminalDoc["ts"] = formatIsoTimestamp(recordingStartEpoch, recordingStartMs);
         terminalDoc["sr"] = appSettings.audio.sampleRate;
         terminalDoc["mc"] = getDeviceId();
         terminalDoc["si"] = getSessionId();
@@ -1749,7 +1820,6 @@ namespace
             PlaybackRequest pr;
             if (xQueueReceive(g_playbackQueue, &pr, 0) == pdTRUE)
             {
-                ensureRecentList();
                 int idx = (g_recentCursor >= 0) ? g_recentCursor : static_cast<int>(g_recentHead);
                 if (pr.cmd == PlaybackCommand::Next)
                 {
@@ -1783,7 +1853,12 @@ namespace
                     br.good = true;
                     playBeepBlocking(br);
                     g_isPlayingFile = true;
-                    (void)playWavFileBlocking(g_recent[idx].path);
+                    if (uploadQueue_lockPendingDir())
+                    {
+                        const String path = g_recent[idx].path;
+                        uploadQueue_unlockPendingDir();
+                        (void)playWavFileBlocking(path.c_str());
+                    }
                     g_isPlayingFile = false;
                 }
             }
@@ -1903,7 +1978,6 @@ namespace
         }
 #endif
 
-        const size_t monoBytes = monoSamples * sizeof(int16_t);
         const float level = calculateAudioLevel(recordingBuffer, monoSamples);
         const float chunkDb = calculateDb(recordingBuffer, monoSamples);
         const float smoothedDb = pushDbAndGetAverage(chunkDb);
@@ -1917,6 +1991,7 @@ namespace
         const int16_t peakSample = calculatePeakSample(recordingBuffer, monoSamples, utilizationPercent);
         
         // Update audio level tracking for VU meter
+        portENTER_CRITICAL(&sessionLock);
         currentAudioLevel = level;
         currentAudioDb = smoothedDb;
         if (level < minAudioLevel) minAudioLevel = level;
@@ -1931,6 +2006,7 @@ namespace
         currentDynamicRangeUtil = utilizationPercent;
         if (peakSample > maxPeakSample) maxPeakSample = peakSample;
         if (utilizationPercent > maxDynamicRangeUtil) maxDynamicRangeUtil = utilizationPercent;
+        portEXIT_CRITICAL(&sessionLock);
 
         const unsigned long now = millis();
         const float thresholdDb = appSettings.audio.audioThreshold - 80;
@@ -2007,25 +2083,21 @@ namespace
             }
         }
 
-        size_t peakRecordingBytes;
-        if (isRecordingModePsram())
+        // Only commit the prefix that fits. The ring must end at the exact
+        // split sample when startRecording copies the previous clip's tail.
+        const size_t limit = recordingSampleLimit();
+        const size_t stored = recordedBytes / sizeof(int16_t);
+        const size_t prefix = stored < limit ? std::min(monoSamples, limit - stored) : 0;
+        if (prefix)
         {
-            const uint32_t maxMs = std::min(appSettings.audio.maxRecordingMs, kPsramMaxRecordingMs);
-            peakRecordingBytes = static_cast<size_t>(
-                (static_cast<uint64_t>(appSettings.audio.sampleRate) * sizeof(int16_t) *
-                 static_cast<uint64_t>(maxMs)) /
-                1000ULL);
-            peakRecordingBytes = std::min(peakRecordingBytes, kPsramRecordingMaxBytes);
+            appendAudioSamples(recordingBuffer, prefix * sizeof(int16_t));
+            if (!isRecording)
+            {
+                pushPreRecordSamples(recordingBuffer, monoSamples);
+                return;
+            }
         }
-        else
-        {
-            peakRecordingBytes = static_cast<size_t>(
-                (static_cast<uint64_t>(appSettings.audio.sampleRate) * sizeof(int16_t) *
-                 static_cast<uint64_t>(appSettings.audio.maxRecordingMs)) /
-                1000ULL);
-        }
-
-        appendAudioSamples(recordingBuffer, monoBytes);
+        pushPreRecordSamples(recordingBuffer, prefix);
 
         if (isSound)
         {
@@ -2036,56 +2108,35 @@ namespace
         const bool silenceExpired = (elapsed >= appSettings.audio.minRecordingMs) &&
                                     ((now - lastSoundMs) >= appSettings.audio.silenceThresholdMs);
 
-        bool maxDurationReached = false;
-        if (isRecordingModePsram())
+        const size_t clipSamples = recordedBytes / sizeof(int16_t);
+        const bool stopForSilence = silenceExpired && !isSampleRecording;
+        if (!stopForSilence && clipSamples < limit)
         {
-            const size_t preRollBytes =
-                (static_cast<uint64_t>(appSettings.audio.sampleRate) * sizeof(int16_t) *
-                 static_cast<uint64_t>(currentPreRecordMsApplied)) /
-                1000ULL;
-            const size_t liveBytes =
-                recordedBytes > preRollBytes ? (recordedBytes - preRollBytes) : 0;
-            maxDurationReached = liveBytes >= peakRecordingBytes;
-        }
-        else
-        {
-            uint32_t maxRecordingMs = appSettings.audio.maxRecordingMs;
-            maxDurationReached = elapsed >= maxRecordingMs;
-        }
-
-        // Sample recordings ignore silence detection - only stop at max duration.
-        if (silenceExpired && !isSampleRecording)
-        {
-            finalizeRecording(true, "silence");
-#if defined(ECHO)
-            if (appSettings.repeaterEnabled && appSettings.repeaterMode == 2)
-            {
-                setPttOut(false);
-            }
-#endif
-            pushPreRecordSamples(recordingBuffer, monoSamples);
             return;
         }
 
-        if (maxDurationReached)
-        {
-            finalizeRecording(true, "max_duration");
+        // finalizeRecording clears the sample flag and the byte count.
+        const bool continueClip = !stopForSilence && isSound && !isSampleRecording;
+        const size_t remainder = monoSamples - prefix;
+        finalizeRecording(true, stopForSilence ? "silence" : "max_duration");
 #if defined(ECHO)
-            if (appSettings.repeaterEnabled && appSettings.repeaterMode == 2)
-            {
-                setPttOut(false);
-            }
-#endif
-            // For sample recordings, don't start a new recording automatically
-            if (isSound && !isSampleRecording)
-            {
-                startRecording(smoothedDb, now, false);
-            }
-            pushPreRecordSamples(recordingBuffer, monoSamples);
-            return;
+        if (appSettings.repeaterEnabled && appSettings.repeaterMode == 2)
+        {
+            setPttOut(false);
         }
-
-        pushPreRecordSamples(recordingBuffer, monoSamples);
+#endif
+        if (continueClip)
+        {
+            const uint32_t rate = appSettings.audio.sampleRate;
+            const unsigned long tailMs = rate ? remainder * 1000UL / rate : 0;
+            startRecording(smoothedDb, now - tailMs, clipSamples);
+            if (isRecording && remainder)
+            {
+                appendAudioSamples(recordingBuffer + prefix, remainder * sizeof(int16_t));
+            }
+        }
+        // Keep each input sample in history exactly once, even if opening failed.
+        pushPreRecordSamples(recordingBuffer + prefix, remainder);
     }
 
     uint8_t codecGainLevelFromDb(int gainDb)
@@ -2396,6 +2447,7 @@ void recordTask(void *pvParameters)
 
     while (true)
     {
+        checkRecordingProgress();
         // Recording is independent of upload success or cloud connectivity: with credentials configured,
         // we keep capturing (including SD mode per settings) while files queue in /pending until upload works again.
         // Check if WiFi credentials are configured
@@ -2428,50 +2480,38 @@ void recordTask(void *pvParameters)
 
 void recorder_incrementErrorCount()
 {
+    const time_t now = time(nullptr);
+    portENTER_CRITICAL(&sessionLock);
+    updateSessionDay(now);
     sessionErrorCount++;
+    portEXIT_CRITICAL(&sessionLock);
 }
 
 void recorder_incrementUploadedCount()
 {
+    const time_t now = time(nullptr);
+    portENTER_CRITICAL(&sessionLock);
+    updateSessionDay(now);
     sessionUploadedCount++;
+    portEXIT_CRITICAL(&sessionLock);
 }
 
 RecordingStats recorder_getSessionStats()
 {
     RecordingStats stats;
-    
-    // Check if we need to reset session (new day)
-    time_t now;
-    time(&now);
-    struct tm nowTm;
-    gmtime_r(&now, &nowTm);
-    struct tm sessionTm;
-    gmtime_r(&sessionStartEpoch, &sessionTm);
-    
-    if (sessionStartEpoch == 0 || 
-        nowTm.tm_year != sessionTm.tm_year || 
-        nowTm.tm_yday != sessionTm.tm_yday) {
-        // New day, reset session counters
-        sessionStartEpoch = now;
-        sessionRecordingCount = 0;
-        sessionTotalDurationMs = 0;
-        sessionUploadedCount = 0;
-        sessionErrorCount = 0;
-        // Reset audio level stats
-        minAudioLevel = 100.0f;
-        maxAudioLevel = 0.0f;
-        minAudioDb = 0.0f;
-        maxAudioDb = -120.0f;
-        audioLevelSum = 0.0f;
-        audioLevelSampleCount = 0;
-        maxPeakSample = 0;
-        maxDynamicRangeUtil = 0.0f;
+    const time_t now = time(nullptr);
+    portENTER_CRITICAL(&sessionLock);
+    updateSessionDay(now);
+    if (activeClip)
+    {
+        stats.activeElapsedMs = static_cast<uint32_t>(recordingUptimeMs() - activeStartMs);
+        stats.activeBytes = activeBytes;
     }
-    
     stats.recordingCount = sessionRecordingCount;
     stats.totalDurationMs = sessionTotalDurationMs;
     stats.uploadedCount = sessionUploadedCount;
     stats.errorCount = sessionErrorCount;
+    portEXIT_CRITICAL(&sessionLock);
     
     return stats;
 }
@@ -2479,6 +2519,7 @@ RecordingStats recorder_getSessionStats()
 AudioLevelStats recorder_getAudioLevelStats()
 {
     AudioLevelStats stats;
+    portENTER_CRITICAL(&sessionLock);
     stats.currentLevel = currentAudioLevel;
     stats.currentDb = currentAudioDb;
     stats.minLevel = minAudioLevel;
@@ -2492,6 +2533,7 @@ AudioLevelStats recorder_getAudioLevelStats()
     stats.dynamicRangeUtil = currentDynamicRangeUtil;
     stats.maxPeakSample = maxPeakSample;
     stats.maxDynamicRangeUtil = maxDynamicRangeUtil;
+    portEXIT_CRITICAL(&sessionLock);
     return stats;
 }
 
@@ -2500,9 +2542,32 @@ bool recorder_isRecording()
     return isRecording;
 }
 
+#if defined(ECHO)
+// The caller holds the pending directory lock, as do history insertion and path lookup.
+void recorder_updateRecentPath(const String &from, const String &to, time_t epoch)
+{
+    for (size_t i = 0; g_recent && i < g_recentCap; ++i)
+    {
+        auto &item = g_recent[i];
+        if (item.valid && from == item.path)
+        {
+            to.toCharArray(item.path, sizeof(item.path));
+            item.epoch = epoch;
+            break;
+        }
+    }
+}
+#endif
+
 time_t recorder_getLastRecordingEpoch()
 {
-    return lastRecordingEpoch;
+    // The daily statistics reset when UTC first becomes valid. The last
+    // recording belongs to this boot independently of those counters.
+    portENTER_CRITICAL(&lastRecordingLock);
+    const time_t epoch = lastRecordingEpoch;
+    const uint64_t start = lastRecordingStartMs;
+    portEXIT_CRITICAL(&lastRecordingLock);
+    return isEpochValid(epoch) || start == UINT64_MAX ? epoch : calculateEpochFromMillis(start);
 }
 
 uint32_t recorder_getLastRecordingDurationMs()
@@ -2512,8 +2577,7 @@ uint32_t recorder_getLastRecordingDurationMs()
 
 String recorder_getCurrentRecordingPath()
 {
-    // Only return path if recording in SD card mode (PSRAM mode returns "PSRAM" which we ignore)
-    if (isRecording && isStorageModeSdCard() && !currentRecordingPath.isEmpty() && currentRecordingPath != "PSRAM") {
+    if (isRecording && isStorageModeSdCard() && currentRecordingPath.startsWith("/pending/")) {
         return currentRecordingPath;
     }
     return String();

@@ -9,15 +9,82 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #ifdef ESP32
 #include <esp_heap_caps.h>
+#include <esp_log.h>
 #endif
 
 namespace
 {
+#ifdef ESP32
+    constexpr char kWifiLogPrefix[] = "%c (%d) %s:";
+    std::atomic<vprintf_like_t> g_sdkLogSink{std::vprintf};
+
+    void writeSdkLog(const char *format, ...)
+    {
+        va_list args;
+        va_start(args, format);
+        g_sdkLogSink.load()(format, args);
+        va_end(args);
+    }
+
+    int filterSdkLog(const char *format, va_list args)
+    {
+        // ESP32's Wi-Fi driver writes the prefix, body, and newline in separate calls.
+        // Keep the pending prefix task-local so logs from other tasks pass through.
+        static thread_local bool prefixPending = false;
+        static thread_local bool skipNewline = false;
+        static thread_local int timestamp = 0;
+
+        if (skipNewline)
+        {
+            skipNewline = false;
+            if (std::strcmp(format, "%s") == 0)
+            {
+                va_list copy;
+                va_copy(copy, args);
+                const bool isNewline = std::strcmp(va_arg(copy, const char *), "\n") == 0;
+                va_end(copy);
+                if (isNewline)
+                    return 0;
+            }
+        }
+
+        if (prefixPending)
+        {
+            prefixPending = false;
+            if (std::strcmp(format, "Set status to INIT") == 0)
+            {
+                skipNewline = true;
+                return 0;
+            }
+            writeSdkLog(kWifiLogPrefix, 'E', timestamp, "wifi");
+        }
+
+        if (std::strcmp(format, kWifiLogPrefix) == 0)
+        {
+            va_list copy;
+            va_copy(copy, args);
+            const int level = va_arg(copy, int);
+            const int logTimestamp = va_arg(copy, int);
+            const char *tag = va_arg(copy, const char *);
+            va_end(copy);
+            if (level == 'E' && std::strcmp(tag, "wifi") == 0)
+            {
+                timestamp = logTimestamp;
+                prefixPending = true;
+                return 0;
+            }
+        }
+
+        return g_sdkLogSink.load()(format, args);
+    }
+#endif
+
     // PSRAM holds batched log text; FAT flush() is separate and less frequent (less SD metadata wear).
     constexpr size_t kLogSdBufferCapacityPsram = 32768;
     constexpr size_t kLogSdBufferCapacityFallback = 2048;
@@ -636,6 +703,14 @@ void logger_begin()
     {
         return;
     }
+
+#ifdef ESP32
+    static const bool sdkLogFilterInstalled = [] {
+        g_sdkLogSink.store(esp_log_set_vprintf(filterSdkLog));
+        return true;
+    }();
+    (void)sdkLogFilterInstalled;
+#endif
 
     g_logMutex = xSemaphoreCreateMutex();
     if (g_logMutex == nullptr)

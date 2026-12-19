@@ -108,7 +108,7 @@ The remaining sections are described below.
   - **Short key**: `wse`  
   - **Legacy key**: `webserverEnabled`  
   - **Type**: boolean  
-  - **Description**: When true, the device runs the HTTP server on port 80 (SPA and APIs). Persisted in NVS.
+  - **Description**: Controls the station dashboard (HTTP, WebSocket, and mDNS). The WiFi setup AP still serves its setup page. Persisted in NVS.
 
 - **`wtp` / `wifiTxPower` – WiFi transmit power**  
   - **Short key**: `wtp`  
