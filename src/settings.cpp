@@ -1108,36 +1108,29 @@ static bool writeSettingsJson(const String& json)
         if (nvs_openNamespace(kSettingsNamespace, false, prefs))
         {
             uint8_t activeSlotValue = (targetSlot == kKeySlot0) ? 0 : 1;
-            NvsResult result = nvs_writeUChar(prefs, kKeyActiveSlot, activeSlotValue);
-            
-            if (result != NvsResult::SUCCESS)
-            {
-            }
-            
-            // Remove old slot if it exists (cleanup)
-            if (currentSlot != nullptr)
+            success = nvs_writeUChar(prefs, kKeyActiveSlot, activeSlotValue) == NvsResult::SUCCESS;
+            if (success && currentSlot != nullptr)
             {
                 nvs_removeKey(prefs, currentSlot);
             }
-            
             nvs_closeNamespace(prefs);
         }
         else
         {
+            success = false;
         }
-        
-        // Update backup
-        g_lastKnownGoodJson = json;
-        g_hasLastKnownGood = true;
-    }
-    else
-    {
-        String errorMsg = settings_getLastError();
-        if (errorMsg.length() > 0)
+
+        if (success)
         {
+            g_lastKnownGoodJson = json;
+            g_hasLastKnownGood = true;
+        }
+        else
+        {
+            setSettingsError("Failed to activate saved settings in NVS");
         }
     }
-    
+
     releaseSettingsMutex();
     
     return success;
@@ -1429,8 +1422,6 @@ static bool jsonToAppSettings(const JsonObject &root)
                                  boolToString(appSettings.sdCard.useSdCard),
                                  boolToString(newValue));
                 appSettings.sdCard.useSdCard = newValue;
-                // Re-evaluate storage mode when useSdCard changes
-                storage_revaluateMode();
             }
         }
         if (sdCard.containsKey(JsonKeys::RECORD_TO_SD_CARD) || sdCard.containsKey("recordToSdCard"))
@@ -1442,8 +1433,6 @@ static bool jsonToAppSettings(const JsonObject &root)
                                  boolToString(appSettings.sdCard.recordToSdCard),
                                  boolToString(newValue));
                 appSettings.sdCard.recordToSdCard = newValue;
-                // Re-evaluate storage mode when recordToSdCard changes
-                storage_revaluateMode();
             }
         }
         if (sdCard.containsKey(JsonKeys::MODE_1BIT) || sdCard.containsKey("mode1bit"))
@@ -2425,6 +2414,14 @@ void settings_clearDebounce()
     g_pendingSettingsSave = false;
 }
 
+static bool saveSerialSettings()
+{
+    settings_clearDebounce();
+    if (settings_save()) return true;
+    g_pendingSettingsSave = true; // Allow retrying SET even if RAM already matches.
+    return false;
+}
+
 String settings_getAllJson()
 {
     DynamicJsonDocument doc(kSettingsJsonDocCapacity);
@@ -2961,6 +2958,10 @@ bool settings_applyJsonFromServer(const String &json)
         setSettingsError(String("JSON parse failed: ") + err.c_str());
         return false;
     }
+
+    // The dashboard switch is a local device setting.
+    doc.remove(JsonKeys::WEBSERVER_ENABLED);
+    doc.remove("webserverEnabled");
 
     if (doc[JsonKeys::MQTT_KEY] == "HIDDEN_FOR_SECURITY") doc.remove(JsonKeys::MQTT_KEY);
     if (doc["mqttKey"] == "HIDDEN_FOR_SECURITY") doc.remove("mqttKey");
@@ -3510,6 +3511,29 @@ bool settings_begin()
     return settings_reload();
 }
 
+static bool isWebserverParam(const String &param)
+{
+    return param == "webserverenabled" || param == "webserver" || param == "wse";
+}
+
+static bool setWebserverEnabled(bool enabled)
+{
+    const bool previous = appSettings.webserverEnabled;
+    if (enabled == previous)
+        return true;
+
+    logSettingChange("webserverEnabled", boolToString(previous), boolToString(enabled));
+    appSettings.webserverEnabled = enabled;
+    settings_clearDebounce();
+    if (!settings_save())
+    {
+        appSettings.webserverEnabled = previous;
+        return false;
+    }
+    system_notifySettingsChanged();
+    return true;
+}
+
 String settings_getParam(const String &param)
 {
     String normalizedParam = normalizeParamAlias(param);
@@ -3518,6 +3542,9 @@ String settings_getParam(const String &param)
 
     if (lowerParam == "hostname" || lowerParam == "hn")
         return String(appSettings.hostname);
+
+    if (isWebserverParam(lowerParam))
+        return boolToString(appSettings.webserverEnabled);
 
     if (lowerParam == "mqtt.key" || lowerParam == "mk")
         return String(appSettings.mqttKey[0] ? "[configured]" : "");
@@ -4227,8 +4254,6 @@ bool settings_setParam(const String &param, const String &value)
                          boolToString(appSettings.sdCard.useSdCard),
                          boolToString(newValue));
         appSettings.sdCard.useSdCard = newValue;
-        // Re-evaluate storage mode when useSdCard changes
-        storage_revaluateMode();
         return settings_save();
     }
     if (lowerParam == "sdcard.recordtosdcard")
@@ -4244,8 +4269,6 @@ bool settings_setParam(const String &param, const String &value)
                          boolToString(appSettings.sdCard.recordToSdCard),
                          boolToString(newValue));
         appSettings.sdCard.recordToSdCard = newValue;
-        // Re-evaluate storage mode when recordToSdCard changes
-        storage_revaluateMode();
         return settings_save();
     }
     if (lowerParam == "sdcard.mode1bit")
@@ -4343,8 +4366,12 @@ bool settings_setParam(const String &param, const String &value)
         return settings_save();
     }
 
-    if (parseUploadEndpointParam(lowerParam, "upload.enabled", endpointIndex))
+    constexpr size_t kCustomEndpointIndex = 3;
+    const bool customHostAlias = lowerParam == "upload.usecustomhost";
+    if (customHostAlias || parseUploadEndpointParam(lowerParam, "upload.enabled", endpointIndex))
     {
+        if (customHostAlias)
+            endpointIndex = kCustomEndpointIndex;
         if (endpointIndex >= kApiEndpointCount)
         {
             setSettingsErrorWithCode(ERR_OUT_OF_RANGE, "endpoint index out of range");
@@ -4352,37 +4379,36 @@ bool settings_setParam(const String &param, const String &value)
         }
         String v = value;
         v.toLowerCase();
-        bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        if (appSettings.upload.enabled[endpointIndex] == newValue)
+        const bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
+        bool changed = appSettings.upload.enabled[endpointIndex] != newValue;
+        if (changed)
         {
-            return true;
+            const String key = String("upload.enabled[") + endpointIndex + "]";
+            logSettingChange(key.c_str(), boolToString(appSettings.upload.enabled[endpointIndex]),
+                             boolToString(newValue));
+            appSettings.upload.enabled[endpointIndex] = newValue;
         }
-        String key = String("upload.enabled[") + endpointIndex + "]";
-        logSettingChange(key.c_str(),
-                         boolToString(appSettings.upload.enabled[endpointIndex]),
-                         boolToString(newValue));
-        appSettings.upload.enabled[endpointIndex] = newValue;
+
+        if (endpointIndex == kCustomEndpointIndex && newValue)
+        {
+            for (size_t i = 0; i < kCustomEndpointIndex; ++i)
+            {
+                if (!appSettings.upload.enabled[i])
+                    continue;
+                const String key = String("upload.enabled[") + i + "]";
+                logSettingChange(key.c_str(), "true", "false");
+                appSettings.upload.enabled[i] = false;
+                changed = true;
+            }
+        }
+
+        if (!changed)
+            return true;
         network_invalidateApiEndpoints();
         settings_clearDebounce();
         return settings_save();
     }
 
-    // Custom = slot 3
-    if (lowerParam == "upload.usecustomhost")
-    {
-        String v = value;
-        v.toLowerCase();
-        bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        if (appSettings.upload.enabled[3] == newValue)
-        {
-            return true;
-        }
-        logSettingChange("upload.enabled[3]", boolToString(appSettings.upload.enabled[3]), boolToString(newValue));
-        appSettings.upload.enabled[3] = newValue;
-        network_invalidateApiEndpoints();
-        settings_clearDebounce();
-        return settings_save();
-    }
     if (lowerParam == "upload.customhost")
     {
         String trimmed = value;
@@ -4451,20 +4477,11 @@ bool settings_setParam(const String &param, const String &value)
         return settings_save();
     }
     
-    // Webserver Enabled (supports "webserverenabled", "webserver", "wse" aliases)
-    if (lowerParam == "webserverenabled" || lowerParam == "webserver" || lowerParam == "wse")
+    if (isWebserverParam(lowerParam))
     {
         String v = value;
         v.toLowerCase();
-        bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        bool oldValue = appSettings.webserverEnabled;
-        if (oldValue == newValue)
-        {
-            return true;
-        }
-        logSettingChange("webserverEnabled", boolToString(oldValue), boolToString(newValue));
-        appSettings.webserverEnabled = newValue;
-        return settings_save();
+        return setWebserverEnabled(v == "1" || v == "true" || v == "yes" || v == "on");
     }
 
     setSettingsErrorWithCode(ERR_UNKNOWN_CMD, String("unknown parameter \"") + param + "\"");
@@ -4596,6 +4613,9 @@ void settings_processSerial()
                         RELEASE_AND_BREAK();
                     }
                     bool ok = settings_setParam(param, value);
+                    // A debounced setter only updated RAM. Commit before acknowledging SET.
+                    if (ok && g_pendingSettingsSave)
+                        ok = saveSerialSettings();
                     if (ok)
                     {
                         String accepted = settings_getParam(param);
@@ -4610,7 +4630,7 @@ void settings_processSerial()
                 }
                 else if (cmd == "SAVE" || cmd == "STORE")
                 {
-                    bool ok = settings_save();
+                    bool ok = saveSerialSettings();
                     if (ok) cliOk(); else cliError(ERR_HW_ERROR, "failed to save settings");
                 }
                 else if (cmd == "RELOAD" || cmd == "LOAD" || cmd == "REFRESH")
@@ -4620,7 +4640,6 @@ void settings_processSerial()
                 }
                 else if (cmd == "READCONFIG" || cmd == "READCONFIGURATIONS" || cmd == "EXPORT" || cmd == "DUMP" || cmd == "DUMPCONFIG")
                 {
-                    settings_reload();
                     String json = settings_getAllJson();
                     if (json.length() == 0) json = "{}";
                     DynamicJsonDocument wrapper(4096);
@@ -5231,30 +5250,10 @@ void settings_processSerial()
                         break;
                     }
                     
-                    String v = rest;
-                    v.toLowerCase();
-                    bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-                    bool oldValue = appSettings.webserverEnabled;
-                    
-                    if (oldValue == newValue)
-                    {
-                        cliOk("webserverEnabled", newValue ? "true" : "false");
-                        RELEASE_AND_BREAK();
-                        break;
-                    }
-                    
-                    appSettings.webserverEnabled = newValue;
-                    
-                    if (settings_save())
-                    {
-                        cliOk("webserverEnabled", newValue ? "true" : "false");
-                        system_notifySettingsChanged();
-                    }
+                    if (settings_setParam("webserver", rest))
+                        cliOk("webserverEnabled", appSettings.webserverEnabled ? "true" : "false");
                     else
-                    {
-                        appSettings.webserverEnabled = oldValue;
                         cliError(ERR_HW_ERROR, "failed to save settings");
-                    }
                 }
                 else if (cmd == "SETTIME" || cmd == "SET_TIME")
                 {

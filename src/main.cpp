@@ -498,6 +498,8 @@ void sendHealthMessage(bool mutexAlreadyHeld)
     
     // Recording and upload stats
     RecordingStats sessionStats = recorder_getSessionStats();
+    recordingDoc["rec_ms"] = sessionStats.activeElapsedMs;
+    recordingDoc["rec_bytes"] = sessionStats.activeBytes;
     recordingDoc["rc"] = sessionStats.recordingCount;
     recordingDoc["uc"] = sessionStats.uploadedCount;
     recordingDoc["pq"] = system_getUploadQueueSize();
@@ -552,27 +554,9 @@ void webServerTask(void *pvParameters)
             watchdogFeedCounter = 0;
         }
         
-        // Check if webserver should be active:
-        // - Always active in AP mode (required for WiFi configuration)
-        // - Active in main mode only if webserverEnabled setting is true
-        bool isAPMode = boondock_server_isAPModeActive();
-        bool shouldRunWebserver = isAPMode || appSettings.webserverEnabled;
-        
-        if (shouldRunWebserver)
-        {
-            boondock_server_loop();
-            
-            // Adaptive polling: use shorter delay when clients are active, longer when idle
-            bool hasClient = boondock_server_hasClient();
-            TickType_t delay = hasClient ? kActivePollDelay : kIdlePollDelay;
-            
-            vTaskDelay(delay);
-        }
-        else
-        {
-            // Webserver disabled - just feed watchdog and wait
-            vTaskDelay(kIdlePollDelay);
-        }
+        // The web task owns dashboard teardown and AP setup service as well as polling.
+        boondock_server_loop();
+        vTaskDelay(boondock_server_hasClient() ? kActivePollDelay : kIdlePollDelay);
     }
 }
 
@@ -881,7 +865,7 @@ void setup()
 
     startAudioCodec();
         
-    if (ensureStorage())
+    if (storage_begin())
     {
         //Initialize in-memory queue PSRAM even if SD card is available.
         psramQueue_begin();
@@ -1010,8 +994,7 @@ void setup()
         health_initTaskHealth(g_healthMetrics.serialTaskHealth, "SerialTask", serialTaskHandle, kSerialTaskStackSize);
     }
 
-    // Only start Maintenance Task if WiFi credentials are configured
-    if (hasWiFiCredentials)
+    // SD settings can also change before WiFi provisioning.
     {
         logDebugf("[Startup] Starting Maintenance Task...");
         BaseType_t maintenanceTaskResult = xTaskCreatePinnedToCore(
@@ -1034,11 +1017,6 @@ void setup()
             // cannot call esp_task_wdt_reset() and would abort the whole system after the timeout.
             health_initTaskHealth(g_healthMetrics.maintenanceTaskHealth, "MaintenanceTask", maintenanceTaskHandle, 8192);
         }
-    }
-    else
-    {
-        //logDebug("[Startup] Skipping Maintenance Task - no WiFi credentials");
-        maintenanceTaskHandle = nullptr;
     }
 
     // Start Web Server Task (needed for both AP mode and normal mode)

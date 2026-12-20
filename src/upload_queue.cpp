@@ -31,6 +31,13 @@ static constexpr uint32_t kPendingRenameRetryDelayMs = 100;
 // In-memory pending count. Loaded once at startup, then updated with upload-list changes.
 static std::atomic<size_t> g_pendingUploadCount{0};
 
+// Byte position of the next fallback appended by RecordTask in this boot.
+// Never infer boot identity from a filename or a plausible uptime.
+static constexpr uint32_t kNoOffset = UINT32_MAX;
+static constexpr char kFallbackDir[] = "/pending/1970/01/01";
+static std::atomic<uint32_t> g_clockOffset{kNoOffset};
+static std::atomic<bool> g_psramNeedsClock{false};
+
 static void decrementPendingUploadCount(size_t amount)
 {
     size_t count = g_pendingUploadCount.load(std::memory_order_relaxed);
@@ -175,7 +182,7 @@ bool psramQueue_begin() {
     return true;
 }
 
-bool psramQueue_addRecording(uint8_t* data, size_t dataSize, uint32_t durationMs, float peakDb, time_t recordedAtEpoch, unsigned long recordedAtMs) {
+bool psramQueue_addRecording(uint8_t* data, size_t dataSize, uint32_t durationMs, float peakDb, time_t recordedAtEpoch, uint64_t recordedAtMs, bool suffix) {
     if (!g_psramQueueInitialized) {
         psramQueue_begin();
     }
@@ -194,6 +201,8 @@ bool psramQueue_addRecording(uint8_t* data, size_t dataSize, uint32_t durationMs
             g_psramQueue[i].peakDb = peakDb;
             g_psramQueue[i].recordedAtEpoch = recordedAtEpoch;
             g_psramQueue[i].recordedAtMs = recordedAtMs;
+            g_psramQueue[i].suffix = suffix;
+            if (!isEpochValid(recordedAtEpoch)) g_psramNeedsClock = true;
             g_psramQueue[i].inUse = true;
             g_psramQueue[i].uploadRetryCount = 0;
             added = true;
@@ -216,12 +225,13 @@ PsramQueueEntry* psramQueue_getNextEntry() {
         return nullptr;
     }
     PsramQueueEntry* oldest = nullptr;
-    time_t oldestEpoch = 0;
+    uint64_t oldestMs = 0;
     for (size_t i = 0; i < kPsramQueueMaxEntries; ++i) {
         if (g_psramQueue[i].inUse && g_psramQueue[i].data != nullptr) {
-            if (oldest == nullptr || g_psramQueue[i].recordedAtEpoch < oldestEpoch) {
+            if (!isEpochValid(g_psramQueue[i].recordedAtEpoch)) continue;
+            if (oldest == nullptr || g_psramQueue[i].recordedAtMs < oldestMs) {
                 oldest = &g_psramQueue[i];
-                oldestEpoch = g_psramQueue[i].recordedAtEpoch;
+                oldestMs = g_psramQueue[i].recordedAtMs;
             }
         }
     }
@@ -273,7 +283,7 @@ void psramQueue_dropOldestEntry() {
         return;
     }
     PsramQueueEntry *oldest = nullptr;
-    time_t oldestEpoch = 0;
+    uint64_t oldestMs = 0;
     for (size_t i = 0; i < kPsramQueueMaxEntries; ++i) {
         if (!g_psramQueue[i].inUse || g_psramQueue[i].data == nullptr) {
             continue;
@@ -281,9 +291,9 @@ void psramQueue_dropOldestEntry() {
         if (&g_psramQueue[i] == g_entryInUpload) {
             continue;
         }
-        if (oldest == nullptr || g_psramQueue[i].recordedAtEpoch < oldestEpoch) {
+        if (oldest == nullptr || g_psramQueue[i].recordedAtMs < oldestMs) {
             oldest = &g_psramQueue[i];
-            oldestEpoch = g_psramQueue[i].recordedAtEpoch;
+            oldestMs = g_psramQueue[i].recordedAtMs;
         }
     }
     if (oldest == nullptr) {
@@ -525,43 +535,30 @@ static bool pendingFullPathFromBasename(const char* basename, char* out, size_t 
     return true;
 }
 
-static bool readLineFromSd(sd_bus::SdFile& file, char* buf, size_t bufLen)
+// Read a bounded row in one SD read, rather than locking twice per byte.
+// The explicit byte position also allows callers to resume after a reboot.
+static bool readLineFromSd(sd_bus::SdFile& file, char* buf, size_t bufLen, uint32_t* offset)
 {
-    if (buf == nullptr || bufLen == 0)
-    {
+    if (!buf || !offset || bufLen < 2 || !file.seek(*offset))
         return false;
-    }
-    size_t n = 0;
-    while (file.available() > 0)
-    {
-        const int c = file.read();
-        if (c < 0)
-        {
-            break;
-        }
-        if (c == '\r')
-        {
-            continue;
-        }
-        if (c == '\n')
-        {
-            buf[n] = '\0';
-            return true;
-        }
-        if (n + 1 < bufLen)
-        {
-            buf[n++] = static_cast<char>(c);
-        }
-    }
-    if (n > 0)
-    {
-        buf[n] = '\0';
-        return true;
-    }
-    return false;
+
+    const size_t n = file.read(reinterpret_cast<uint8_t*>(buf), bufLen);
+    if (!n || n > bufLen)
+        return false;
+    char* end = static_cast<char*>(memchr(buf, '\n', n));
+    if (!end)
+        return false; // Do not consume a partial or malformed row.
+    const size_t consumed = end - buf + 1;
+    if (consumed > UINT32_MAX - *offset)
+        return false;
+    *offset += consumed;
+    if (end > buf && end[-1] == '\r')
+        --end;
+    *end = '\0';
+    return true;
 }
 
-static void trimInPlace(char* s)
+static void trimUploadListRow(char* s)
 {
     if (s == nullptr)
     {
@@ -571,6 +568,14 @@ static void trimInPlace(char* s)
     while (*start == ' ' || *start == '\t')
     {
         ++start;
+    }
+    // A comment tracks a local-only WAV awaiting sync. It must never
+    // become an upload or count toward the queue, even after a reboot.
+    // A ! prefix is a completed row; its length is kept unchanged.
+    if (*start == '#' || *start == '!')
+    {
+        *s = 0;
+        return;
     }
     if (start != s)
     {
@@ -583,7 +588,8 @@ static void trimInPlace(char* s)
     }
 }
 
-static bool uploadList_appendBasename(const char* listPath, const char* basename)
+static bool uploadList_appendBasename(const char* listPath, const char* basename,
+                                      uint32_t* rowOffset = nullptr, bool fallback = false)
 {
     if (listPath == nullptr || basename == nullptr || basename[0] == '\0')
     {
@@ -595,110 +601,165 @@ static bool uploadList_appendBasename(const char* listPath, const char* basename
         logErrorf("[UploadList] Failed to append %s to %s\n", basename, listPath);
         return false;
     }
-    listFile.println(basename);
+    const bool first = fallback && g_clockOffset == kNoOffset;
+    // A newly created ESP32 VFS file may not have a cached stat until a
+    // write is flushed. Compute the row start from its committed end.
+    if (first) g_clockOffset = 0;
+    const size_t written = listFile.println(basename);
+    bool complete = written == strlen(basename) + 2; // CRLF
+    if (complete && (first || rowOffset))
+    {
+        listFile.flush();
+        const size_t end = listFile.size();
+        complete = end >= written;
+        if (complete && rowOffset) *rowOffset = end - written;
+        if (complete && first) g_clockOffset = end - written;
+    }
     listFile.close();
-    return true;
+    if (first && !complete) g_clockOffset = kNoOffset;
+    return complete;
 }
 
-static uint32_t uploadList_readIndex(const char* dayDir)
+static bool uploadList_writeIndex(const char* dayDir, uint32_t offset);
+
+// B1 stores a byte offset and its complement. A torn or invalid cursor
+// falls back to scanning from zero. Untagged indexes are legacy line counts.
+static uint32_t uploadList_readIndex(const char* dayDir, sd_bus::SdFile& listFile,
+                                     bool migrate = false)
 {
-    if (dayDir == nullptr || dayDir[0] == '\0')
-    {
-        return 0;
-    }
     char idxPath[64];
     std::snprintf(idxPath, sizeof(idxPath), "%s/%s", dayDir, kUploadListIndexFileName);
-    if (!sd_bus::exists(idxPath))
-    {
-        return 0;
-    }
-    sd_bus::SdFile idxFile = sd_bus::open(idxPath, FILE_READ);
+    auto idxFile = sd_bus::open(idxPath, FILE_READ);
     if (!idxFile)
+        return 0;
+
+    char buf[40];
+    uint32_t idxOffset = 0;
+    const bool read = readLineFromSd(idxFile, buf, sizeof(buf), &idxOffset);
+    idxFile.close();
+    if (!read)
+        return 0;
+
+    unsigned long value = 0, inverse = 0;
+    int consumed = 0;
+    if (sscanf(buf, "B1:%lu:%lu%n", &value, &inverse, &consumed) == 2 &&
+        buf[consumed] == '\0' && value <= UINT32_MAX && inverse <= UINT32_MAX &&
+        (uint32_t(value) ^ uint32_t(inverse)) == UINT32_MAX)
     {
+        if (value == 0)
+            return 0;
+        uint8_t previous = 0;
+        if (value <= listFile.size() && listFile.seek(value - 1) &&
+            listFile.read(&previous, 1) == 1 && previous == '\n')
+            return uint32_t(value);
         return 0;
     }
-    char buf[16];
-    uint32_t index = 0;
-    if (readLineFromSd(idxFile, buf, sizeof(buf)))
+
+    // Preserve the existing logical cursor. Startup persists the conversion;
+    // if that write fails, the next head completion will try again.
+    consumed = 0;
+    if (buf[0] < '0' || buf[0] > '9' ||
+        sscanf(buf, "%lu%n", &value, &consumed) != 1 ||
+        buf[consumed] != '\0' || value > UINT32_MAX)
+        return 0;
+    uint32_t offset = 0;
+    char line[80];
+    for (unsigned long i = 0; i < value; ++i)
     {
-        index = static_cast<uint32_t>(strtoul(buf, nullptr, 10));
+        if (!readLineFromSd(listFile, line, sizeof(line), &offset))
+            return 0;
+        if ((i & 31U) == 31U)
+        {
+            esp_task_wdt_reset();
+            vTaskDelay(1);
+        }
     }
-    idxFile.close();
-    return index;
+    if (migrate && !uploadList_writeIndex(dayDir, offset))
+        logWarnf("[UploadList] Legacy cursor migration deferred for %s", dayDir);
+    return offset;
 }
 
-static bool uploadList_writeIndex(const char* dayDir, uint32_t index)
+static bool uploadList_writeIndex(const char* dayDir, uint32_t offset)
 {
-    if (dayDir == nullptr || dayDir[0] == '\0')
-    {
-        return false;
-    }
     char idxPath[64];
     std::snprintf(idxPath, sizeof(idxPath), "%s/%s", dayDir, kUploadListIndexFileName);
-    sd_bus::SdFile idxFile = sd_bus::open(idxPath, FILE_WRITE);
+    auto idxFile = sd_bus::open(idxPath, FILE_WRITE);
     if (!idxFile)
-    {
-        logErrorf("[UploadList] Failed to write index %lu to %s\n", static_cast<unsigned long>(index), idxPath);
         return false;
-    }
-    idxFile.printf("%lu\n", static_cast<unsigned long>(index));
+    char buf[40];
+    const int n = std::snprintf(buf, sizeof(buf), "B1:%lu:%lu\n",
+                                static_cast<unsigned long>(offset),
+                                static_cast<unsigned long>(offset ^ UINT32_MAX));
+    const bool ok = n > 0 && size_t(n) < sizeof(buf) &&
+        idxFile.write(reinterpret_cast<const uint8_t*>(buf), size_t(n)) == size_t(n);
+    idxFile.flush();
     idxFile.close();
-    return true;
+    return ok;
+}
+
+// Mark just the completed row in place. Unlike advancing a line-number
+// cursor, this cannot retire a valid earlier recording skipped for retry.
+// Preserve all offsets, including the current-boot clock recovery offset.
+static bool uploadList_markCompleted(const char* listPath, uint32_t rowOffset)
+{
+    auto file = sd_bus::open(listPath, "r+");
+    if (!file)
+        return false;
+    const bool ok = file.seek(rowOffset) && file.write(uint8_t('!')) == 1;
+    file.flush();
+    file.close();
+    if (!ok)
+        return false;
+    auto verify = sd_bus::open(listPath, FILE_READ);
+    uint8_t marker = 0;
+    const bool verified = verify && verify.seek(rowOffset) &&
+        verify.read(&marker, 1) == 1 && marker == '!';
+    verify.close();
+    return verified;
 }
 
 static bool uploadList_advancePastBasename(const char* dayDir, const char* basename)
 {
-    if (dayDir == nullptr || dayDir[0] == '\0' || basename == nullptr || basename[0] == '\0')
-    {
+    if (!dayDir || !*dayDir || !basename || !*basename)
         return false;
-    }
     char listPath[64];
     std::snprintf(listPath, sizeof(listPath), "%s/%s", dayDir, kUploadListFileName);
-    if (!sd_bus::exists(listPath))
-    {
-        return false;
-    }
-
-    const uint32_t startIndex = uploadList_readIndex(dayDir);
-    sd_bus::SdFile listFile = sd_bus::open(listPath, FILE_READ);
+    auto listFile = sd_bus::open(listPath, FILE_READ);
     if (!listFile)
-    {
         return false;
-    }
 
+    uint32_t offset = uploadList_readIndex(dayDir, listFile);
+    bool earlierPending = false;
+    uint32_t scanned = 0;
     char line[80];
-    uint32_t lineNum = 0;
-    uint32_t newIndex = startIndex;
-    size_t removedCount = 0;
-    while (readLineFromSd(listFile, line, sizeof(line)))
+    for (;;)
     {
-        trimInPlace(line);
-        if (lineNum >= startIndex && line[0] != '\0')
-        {
-            ++removedCount;
-        }
-        if (lineNum >= startIndex && line[0] != '\0' && strcmp(line, basename) == 0)
-        {
-            newIndex = lineNum + 1;
+        if (++scanned % 32 == 0)
+            esp_task_wdt_reset();
+        const uint32_t rowOffset = offset;
+        if (!readLineFromSd(listFile, line, sizeof(line), &offset))
             break;
+        trimUploadListRow(line);
+        if (!line[0])
+            continue;
+        if (strcmp(line, basename) != 0)
+        {
+            earlierPending = true;
+            continue;
         }
-        ++lineNum;
+        listFile.close();
+        if (!uploadList_markCompleted(listPath, rowOffset))
+            return false;
+
+        // The row marker is authoritative; a cursor-write failure only
+        // causes extra scanning. Never advance beyond an earlier live row.
+        if (!earlierPending && !uploadList_writeIndex(dayDir, offset))
+            logWarnf("[UploadList] Could not persist byte cursor for %s", dayDir);
+        decrementPendingUploadCount(1);
+        return true;
     }
     listFile.close();
-
-    if (newIndex == startIndex)
-    {
-        return false;
-    }
-    if (newIndex > startIndex)
-    {
-        if (!uploadList_writeIndex(dayDir, newIndex))
-        {
-            return false;
-        }
-        decrementPendingUploadCount(removedCount);
-    }
-    return true;
+    return false;
 }
 
 static void uploadList_seedDayFromWavs(const char* dayDir)
@@ -826,9 +887,12 @@ static void findNewestDayDir(const String& dirPath, String& newestDayDir, uint32
 
     if (!sawChildDir && (sawList || sawWav))
     {
-        if (!sawList && sawWav)
+        if (!sawList && sawWav && lockPendingDirScanAttempt())
         {
-            uploadList_seedDayFromWavs(dirPath.c_str());
+            // Do not seed a new .wav between the recorder's rename and
+            // its list append. That would classify it as a previous boot.
+            if (!recorder_isRecording()) uploadList_seedDayFromWavs(dirPath.c_str());
+            uploadQueue_unlockPendingDir();
         }
         if (!beforeDayDir.isEmpty() && dirPath >= beforeDayDir)
         {
@@ -850,76 +914,46 @@ static String pickNextFromDayList(const char* dayDir, const char* skipFullPath)
 {
     char listPath[64];
     std::snprintf(listPath, sizeof(listPath), "%s/%s", dayDir, kUploadListFileName);
-    if (!sd_bus::exists(listPath))
-    {
-        return String();
-    }
-
-    uint32_t lineIndex = uploadList_readIndex(dayDir);
-    sd_bus::SdFile listFile = sd_bus::open(listPath, FILE_READ);
+    auto listFile = sd_bus::open(listPath, FILE_READ);
     if (!listFile)
-    {
         return String();
-    }
 
+    uint32_t offset = uploadList_readIndex(dayDir, listFile);
+    const bool fallback = strcmp(dayDir, kFallbackDir) == 0;
     char line[80];
     String chosen;
-    uint32_t lineNum = 0;
-    size_t skippedCount = 0;
-    bool skippedLiveEntry = false;
-    while (readLineFromSd(listFile, line, sizeof(line)))
+    while ((!fallback || offset < g_clockOffset.load()) &&
+           readLineFromSd(listFile, line, sizeof(line), &offset))
     {
-        const uint32_t thisLine = lineNum++;
-        trimInPlace(line);
-        if (thisLine < lineIndex)
-        {
+        if (fallback && offset > g_clockOffset.load())
+            break;
+        trimUploadListRow(line);
+        if (!line[0] || !strstr(line, ".wav"))
             continue;
-        }
-        if (line[0] == '\0')
-        {
-            continue;
-        }
-        if (!strstr(line, ".wav"))
-        {
-            ++skippedCount;
-            continue;
-        }
         char fullPath[kMaxUploadPathLength];
         if (!pendingFullPathFromBasename(line, fullPath, sizeof(fullPath)))
-        {
             std::snprintf(fullPath, sizeof(fullPath), "%s/%s", dayDir, line);
-        }
-        if (skipFullPath != nullptr && skipFullPath[0] != '\0' && strcmp(fullPath, skipFullPath) == 0)
-        {
-            skippedLiveEntry = true;
-            ++skippedCount;
+        if (skipFullPath && strcmp(fullPath, skipFullPath) == 0)
             continue;
-        }
-        if (!sd_bus::exists(fullPath))
+        const auto status = sd_bus::pathStatus(fullPath);
+        if (status == sd_bus::PathStatus::Error)
+            break;
+        if (status == sd_bus::PathStatus::Missing)
         {
-            // Never advance the persistent cursor over a valid file excluded by skipFullPath.
-            if (skippedLiveEntry)
+            // Only repair a move interrupted before cursor commit when
+            // absence is explicit and the archived file is confirmed.
+            const String inbox = String("/inbox") + String(fullPath).substring(8);
+            if (sd_bus::pathStatus(inbox.c_str()) == sd_bus::PathStatus::Present &&
+                lockPendingDirRenameAttempt())
             {
-                ++skippedCount;
-                continue;
-            }
-            if (lockPendingDirRenameAttempt())
-            {
-                if (uploadList_writeIndex(dayDir, thisLine + 1))
-                {
-                    decrementPendingUploadCount(skippedCount + 1);
-                    lineIndex = thisLine + 1;
-                    skippedCount = 0;
-                }
-                else
-                {
-                    ++skippedCount;
-                }
+                listFile.close();
+                if (sd_bus::pathStatus(fullPath) == sd_bus::PathStatus::Missing &&
+                    sd_bus::pathStatus(inbox.c_str()) == sd_bus::PathStatus::Present)
+                    uploadList_advancePastBasename(dayDir, line);
                 uploadQueue_unlockPendingDir();
-            }
-            else
-            {
-                ++skippedCount;
+                listFile = sd_bus::open(listPath, FILE_READ);
+                if (!listFile)
+                    return String();
             }
             continue;
         }
@@ -930,7 +964,151 @@ static String pickNextFromDayList(const char* dayDir, const char* skipFullPath)
     return chosen;
 }
 
-bool uploadList_addPending(const char* fullWavPath)
+// A move retains one pending recording. Reserve its destination in the new
+// list before renaming so either side of a power loss is discoverable.
+static bool retireListRow(const char* list, uint32_t offset, size_t length)
+{
+    // Preserve the newline and all other line numbers (including older boots).
+    uint8_t spaces[64];
+    if (length > sizeof(spaces)) return false;
+    memset(spaces, ' ', length);
+    auto file = sd_bus::open(list, "r+");
+    if (!file) return false;
+    const bool ok = file.seek(offset) && file.write(spaces, length) == length;
+    file.close();
+    return ok;
+}
+
+static bool recordingPathUsed(const String &path)
+{
+    return sd_bus::exists(path) || sd_bus::exists("/inbox" + path.substring(8));
+}
+
+String pendingRecordingTarget(time_t epoch, uint64_t startMs)
+{
+    String path = pendingRecordingPath(recordingBasename(epoch, startMs));
+    if (path.isEmpty()) return String();
+    const String parent = path.substring(0, path.lastIndexOf('/'));
+    if (!sd_bus::exists(parent) && !storage_ensureDirectoryPath(parent.c_str())) return String();
+    if (!recordingPathUsed(path)) return path;
+
+    // Reboots can repeat uptime. Keep the actual start tick for reconstruction.
+    if (isEpochValid(epoch))
+        path = pendingRecordingPath(recordingBasename(epoch, startMs, true));
+    else
+        path = path.substring(0, path.length() - 4) + "_" + getSessionId() + ".wav";
+    return recordingPathUsed(path) ? String() : path;
+}
+
+// NetworkTask only, holding the pending directory lock. Read at most one
+// current-boot entry per pass. The original stays queued on any failed move.
+static bool correctNextRecording()
+{
+    const uint32_t offset = g_clockOffset;
+    char list[64];
+    snprintf(list, sizeof(list), "%s/%s", kFallbackDir, kUploadListFileName);
+    auto file = sd_bus::open(list, FILE_READ);
+    if (!file || !file.seek(offset)) return false;
+    const size_t size = file.size();
+    char line[80];
+    const size_t n = file.read(reinterpret_cast<uint8_t *>(line), sizeof(line));
+    file.close();
+    if (!n || n > sizeof(line) || size < offset + n) return false;
+    char* end = static_cast<char*>(memchr(line, '\n', n));
+    if (!end) return false;
+    const uint32_t next = offset + (end - line) + 1;
+    if (end > line && end[-1] == '\r') --end;
+    *end = 0;
+
+    if (line[0] == '!')
+    {
+        g_clockOffset = next >= size ? kNoOffset : next;
+        return true;
+    }
+    const bool localOnly = line[0] == '#';
+    const char* base = localOnly ? line + 1 : line;
+    unsigned long long startMs = 0;
+    if (sscanf(base, "1970-01-01-00-00-00_%llu", &startMs) != 1) return false;
+    const String source = String(kFallbackDir) + "/" + base;
+    const time_t epoch = calculateEpochFromMillis(startMs);
+    if (!isEpochValid(epoch) || !sd_bus::exists(source)) return false;
+    const String destination = pendingRecordingTarget(epoch, startMs);
+    char targetList[80];
+    if (destination.isEmpty() ||
+        !listPathForPendingWav(destination.c_str(), targetList, sizeof(targetList))) return false;
+    const char* name = strrchr(destination.c_str(), '/') + 1;
+    uint32_t reserved = 0;
+    if (localOnly)
+    {
+        // The legacy scanner seeds all WAVs if no list exists for a day.
+        // Establish an empty list before moving a local-only recording.
+        if (!sd_bus::exists(targetList))
+        {
+            auto empty = sd_bus::open(targetList, FILE_APPEND);
+            if (!empty) return false;
+            empty.close();
+        }
+    }
+    else if (!uploadList_appendBasename(targetList, name, &reserved)) return false;
+
+    const bool moved = sd_bus::rename(source, destination);
+    const bool retired = moved ? retireListRow(list, offset, strlen(line))
+                               : localOnly || retireListRow(targetList, reserved, strlen(name));
+    if (!retired)
+    {
+        // The ordinary missing-file cursor cleanup will debit this stale row.
+        if (!localOnly) g_pendingUploadCount.fetch_add(1, std::memory_order_relaxed);
+        logWarnf("[Clock] Could not retire stale upload list row for %s", line);
+    }
+    if (!moved) return false;
+    g_clockOffset = next >= size ? kNoOffset : next;
+#if defined(ECHO)
+    recorder_updateRecentPath(source, destination, epoch);
+#endif
+    recordings_correctSummary(source, destination);
+    logDebugf("[Clock] Corrected %s -> %s", source.c_str(), destination.c_str());
+    return true;
+}
+
+void uploadQueue_correctClock()
+{
+    if ((!g_psramNeedsClock && g_clockOffset == kNoOffset) || !isEpochValid(time(nullptr))) return;
+    if (g_psramNeedsClock && g_psramMutex && xSemaphoreTake(g_psramMutex, 0) == pdTRUE)
+    {
+        g_psramNeedsClock = false;
+        for (auto &entry : g_psramQueue)
+        {
+            if (entry.inUse && !isEpochValid(entry.recordedAtEpoch))
+            {
+                entry.recordedAtEpoch = calculateEpochFromMillis(entry.recordedAtMs);
+                if (!isEpochValid(entry.recordedAtEpoch))
+                {
+                    g_psramNeedsClock = true;
+                    continue;
+                }
+                // The six slots need not be in chronological order.
+                for (const auto &earlier : g_psramQueue)
+                {
+                    if (earlier.inUse && earlier.recordedAtMs < entry.recordedAtMs &&
+                        entry.recordedAtMs - earlier.recordedAtMs < 1000 &&
+                        calculateEpochFromMillis(earlier.recordedAtMs) == entry.recordedAtEpoch)
+                    {
+                        entry.suffix = true;
+                        break;
+                    }
+                }
+            }
+        }
+        xSemaphoreGive(g_psramMutex);
+    }
+    static uint32_t retryAt = 0;
+    if (g_clockOffset == kNoOffset || !isStorageModeSdCard() ||
+        (retryAt && int32_t(millis() - retryAt) < 0) || !uploadQueue_lockPendingDir(0)) return;
+    retryAt = correctNextRecording() ? 0 : millis() + 1000;
+    uploadQueue_unlockPendingDir();
+}
+
+bool uploadList_recordFinalized(const char* fullWavPath, bool upload)
 {
     if (fullWavPath == nullptr || fullWavPath[0] == '\0' || !isStorageModeSdCard())
     {
@@ -949,8 +1127,18 @@ bool uploadList_addPending(const char* fullWavPath)
         logWarnf("[UploadList] Failed to lock /pending to append %s", basename);
         return false;
     }
-    const bool ok = uploadList_appendBasename(listPath, basename);
-    if (ok)
+    const bool fallback = strncmp(fullWavPath, kFallbackDir, strlen(kFallbackDir)) == 0;
+    if (!upload && fallback)
+    {
+        // No upload was requested. A comment retains just the name
+        // for this boot's clock correction and is ignored by the queue.
+        const String comment = String("#") + basename;
+        const bool ok = uploadList_appendBasename(listPath, comment.c_str(), nullptr, true);
+        uploadQueue_unlockPendingDir();
+        return ok;
+    }
+    const bool ok = !upload || uploadList_appendBasename(listPath, basename, nullptr, fallback);
+    if (upload && ok)
     {
         logDebugf("[UploadList] Added %s to %s", basename, listPath);
         g_pendingUploadCount.fetch_add(1, std::memory_order_relaxed);
@@ -1032,19 +1220,20 @@ static void scanPendingCountListLines(const String& dirPath, size_t& count, uint
         }
         else if (basenameOnly(nameStr) == kUploadListFileName)
         {
-            const uint32_t startIndex = uploadList_readIndex(dirPath.c_str());
             sd_bus::SdFile listFile = sd_bus::open(fullPath, FILE_READ);
             if (listFile)
             {
                 char line[80];
-                uint32_t lineNum = 0;
-                while (readLineFromSd(listFile, line, sizeof(line)))
+                uint32_t offset = uploadList_readIndex(dirPath.c_str(), listFile, true);
+                while (readLineFromSd(listFile, line, sizeof(line), &offset))
                 {
-                    const uint32_t thisLine = lineNum++;
-                    trimInPlace(line);
-                    if (thisLine >= startIndex && line[0] != '\0')
+                    trimUploadListRow(line);
+                    if (line[0] != '\0')
+                        ++count;
+                    if (++iterationCount % 32 == 0)
                     {
-                        count++;
+                        esp_task_wdt_reset();
+                        vTaskDelay(1);
                     }
                 }
                 listFile.close();
@@ -1193,8 +1382,7 @@ static String moveFileToInbox(const char* path) {
     // Parse date from filename: YYYY-MM-DD-HH-MM-SS.wav
     // Extract YYYY, MM, DD
     if (filename.length() < 19) {
-        // Filename too short, just delete it
-        sd_bus::remove(path);
+        // An invalid path is not permission to delete the recording.
         return String();
     }
     
@@ -1209,11 +1397,13 @@ static String moveFileToInbox(const char* path) {
     // Create directory structure
     if (!storage_ensureDirectoryPath(destDir.c_str())) {
         logErrorf("[UploadQueue] Failed to create inbox directory: %s\n", destDir.c_str());
-        // Fall back to deletion
-        sd_bus::remove(path);
         return String();
     }
     
+    // Never overwrite a different local recording on an archive collision.
+    if (sd_bus::pathStatus(destPath.c_str()) != sd_bus::PathStatus::Missing)
+        return String();
+
     // Move file (rename)
     logDebugf("[UploadQueue] Moving file to inbox: %s -> %s", path, destPath.c_str());
     if (sd_bus::rename(path, destPath.c_str())) {
@@ -1221,13 +1411,7 @@ static String moveFileToInbox(const char* path) {
         return destPath;
     }
     
-    logErrorf("[UploadQueue] Failed to move file, deleting: %s\n", path);
-    logDebugf("[UploadQueue] Deleting file after failed move: %s", path);
-    if (sd_bus::remove(path)) {
-        logDebugf("[UploadQueue] File deleted successfully: %s", path);
-    } else {
-        logDebugf("[UploadQueue] Failed to delete file: %s", path);
-    }
+    logErrorf("[UploadQueue] Failed to move file; retained in pending: %s\n", path);
     return String();
 }
 
@@ -1240,7 +1424,7 @@ bool uploadQueue_markUploaded(const char* path) {
         return false;
     }
     String destPath = moveFileToInbox(path);
-    const bool ok = !destPath.isEmpty() || !sd_bus::exists(path);
+    const bool ok = !destPath.isEmpty();
     if (ok) {
         char basename[64];
         copyBasenameFromFullPath(path, basename, sizeof(basename));
@@ -1265,7 +1449,7 @@ bool uploadQueue_markUploadedWithRecord(const char* path, const UploadIndexRecor
         return false;
     }
     String destPath = moveFileToInbox(path);
-    if (!destPath.isEmpty() || !sd_bus::exists(path)) {
+    if (!destPath.isEmpty()) {
         char basename[64];
         copyBasenameFromFullPath(path, basename, sizeof(basename));
         char dayDir[40];
@@ -1277,9 +1461,8 @@ bool uploadQueue_markUploadedWithRecord(const char* path, const UploadIndexRecor
         }
     }
     if (destPath.isEmpty()) {
-        const bool gone = !sd_bus::exists(path);
         uploadQueue_unlockPendingDir();
-        return gone;
+        return false;
     }
 
     // Release /pending mutex before index I/O: append writes /inbox/.../index.json and can be slow on SD;
@@ -1333,7 +1516,7 @@ bool uploadQueue_appendToIndex(const char* inboxPath, const UploadIndexRecord& r
     recorder["durationMs"] = record.durationMs;
     recorder["size"] = static_cast<uint32_t>(record.fileSize);
     recorder["dataBytes"] = static_cast<uint32_t>(record.sizeBytes);
-    recorder["timestamp"] = record.timestamp;
+    if (record.timestamp[0]) recorder["timestamp"] = record.timestamp;
     recorder["path"] = filename;
     if (record.peakDb > -120.0f) {
         recorder["decibel"] = record.peakDb;

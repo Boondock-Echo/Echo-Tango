@@ -179,6 +179,8 @@ Then it waits up to **2 seconds** for `DONE` (early reboot) or reboots automatic
 ---
 
 ### WEBSERVER / WEB_SERVER
+Use `webserver off` to disable the station dashboard and mDNS, or `webserver on` to re-enable them. The WiFi setup AP and its web page remain available.
+
 **Format**: `webserver` or `web_server` — optional `on|off|true|false|1|0|yes|no`
 
 **Response**:

@@ -411,6 +411,13 @@ void maintenanceTask(void *pvParameters)
     {
         unsigned long now = millis();
         
+        storage_service();
+        if (!network_hasAnyWiFiCredentials())
+        {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
         // Feed watchdog every iteration to prevent timeout during potentially long operations
         // (network operations, file operations, etc. can take >30 seconds when WiFi is unstable)
         esp_task_wdt_reset();
@@ -516,19 +523,11 @@ void maintenanceTask(void *pvParameters)
                 }
 
                 esp_task_wdt_reset();
-                storage_updateHealthMetrics();
-                storage_checkCapacityAlerts();
+                // The health block already refreshed storage; eviction refreshes it too.
+                storage_checkCapacityAlerts(false);
                 esp_task_wdt_reset();
             }
 
-            // Only retry mount if not permanently disabled
-            if (!g_storageHealthMetrics.mountStable && !isSdCardPermanentlyDisabled())
-            {
-                esp_task_wdt_reset(); // Feed watchdog before potentially long SD card operation
-                storage_retryMount();
-                esp_task_wdt_reset(); // Feed watchdog after SD card operation
-            }
-            
             // Check network
             static bool lastWiFiState = false;
             bool currentWiFiState = isWiFiConnected();
@@ -585,20 +584,19 @@ void maintenanceTask(void *pvParameters)
             lastPeriodicHealthMs = now;
         }
         
-        // Periodic cleanup (every hour)
+        // Legacy marker retention is day-based; do not scan recordings hourly.
+        // Summary deletion belongs to explicit inbox-day eviction, not a scan
+        // that can mistake a pending-only day for deleted recordings.
         static unsigned long lastCleanupMs = 0;
         if (isStorageModeSdCard() && timeKeeper().timeIsValid())
         {
-            if (lastCleanupMs == 0 || (now - lastCleanupMs) >= ONE_HOUR_MS)
+            if (lastCleanupMs == 0 || (now - lastCleanupMs) >= 24UL * ONE_HOUR_MS)
             {
                 lastCleanupMs = now;
-                esp_task_wdt_reset(); // Feed watchdog before potentially very long cleanup operation
+                esp_task_wdt_reset();
                 storage_cleanupOldUploadedFiles(30);
-                esp_task_wdt_reset(); // Feed watchdog after cleanup
-                storage_checkCapacityAlerts();
                 esp_task_wdt_reset();
-                storage_pruneRecordingsSummariesWithoutInbox();
-                esp_task_wdt_reset();
+                storage_checkCapacityAlerts(false);
             }
         }
         

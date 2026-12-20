@@ -27,9 +27,6 @@ TimeKeeper &timeKeeper()
 
 void TimeKeeper::begin()
 {
-    // Record boot time immediately for millis-based time calculation
-    recordBootTime();
-    
     // Apply timezone from settings (must be done before NTP sync)
     applyTimezoneFromSettings();
     
@@ -42,10 +39,6 @@ void TimeKeeper::begin()
     // TANGO may already have a valid UTC time in the MCP7941x. NTP still runs
     // once Wi-Fi is up and writes that time back into the chip.
     refreshExternalRtc();
-    if (bootTimeEpoch == 0 && timeIsValid())
-    {
-        time(&bootTimeEpoch);
-    }
 }
 
 void TimeKeeper::loop()
@@ -356,13 +349,6 @@ bool TimeKeeper::setSystemTime(time_t epochSeconds, long microseconds)
         return false;
     }
 
-    // First accepted clock is the boot epoch used by millis-based reconstruction.
-    // Timestamp recalculation was removed; files in /pending are uploaded as-is.
-    if (bootTimeEpoch == 0 && bootTimeRecorded)
-    {
-        bootTimeEpoch = epochSeconds;
-    }
-
     double deltaSeconds = static_cast<double>(target.tv_sec - before.tv_sec);
     deltaSeconds += static_cast<double>(target.tv_usec - before.tv_usec) / 1000000.0;
     
@@ -453,30 +439,6 @@ void TimeKeeper::refreshExternalRtc()
         }
     }
 #endif
-}
-
-void TimeKeeper::recordBootTime()
-{
-    if (!bootTimeRecorded)
-    {
-        bootTimeMs = millis();
-        bootTimeRecorded = true;
-    }
-}
-
-unsigned long TimeKeeper::getBootTimeMs() const
-{
-    return bootTimeMs;
-}
-
-time_t TimeKeeper::getBootTimeEpoch() const
-{
-    return bootTimeEpoch;
-}
-
-bool TimeKeeper::hasBootTime() const
-{
-    return bootTimeRecorded;
 }
 
 bool TimeKeeper::validateTimeBeforeCriticalOperation() const

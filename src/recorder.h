@@ -16,6 +16,8 @@ void recorder_invalidatePendingDirectoryCache();
 
 // Get recording statistics for current session
 struct RecordingStats {
+    uint32_t activeElapsedMs = 0;
+    size_t activeBytes = 0;
     int recordingCount = 0;
     uint64_t totalDurationMs = 0;
     int uploadedCount = 0;
@@ -52,6 +54,10 @@ bool recorder_isRecording();
 
 // Start a sample recording without threshold checks (for SAMPLE command)
 bool recorder_startSampleRecording();
+
+#if defined(ECHO)
+void recorder_updateRecentPath(const String &from, const String &to, time_t epoch);
+#endif
 
 // Get last recording information
 time_t recorder_getLastRecordingEpoch();

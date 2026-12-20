@@ -4,9 +4,9 @@
 #include <time.h>
 
 // Filesystem-based upload queue
-// WAV files live in /pending/YYYY/MM/DD/. Pending names are append-only in upload_list;
+// WAV files live in /pending/YYYY/MM/DD/. Pending names are appended to upload_list;
 // upload_list.idx holds the next line to upload. After success the file moves to /inbox
-// and the index advances (the list file is not rewritten).
+// and the index advances. Clock recovery blanks moved rows in place.
 
 // Directory paths
 constexpr const char* kPendingDir = "/pending";
@@ -19,7 +19,8 @@ struct PsramQueueEntry {
     uint32_t durationMs = 0;      // Recording duration
     float peakDb = -120.0f;       // Peak audio level
     time_t recordedAtEpoch = 0;   // Recording timestamp
-    unsigned long recordedAtMs = 0; // Recording timestamp millis
+    uint64_t recordedAtMs = 0; // First sample uptime, valid only this boot
+    bool suffix = false;
     bool inUse = false;           // Whether this slot is in use
     uint8_t uploadRetryCount = 0; // Consecutive upload failures for this entry
 };
@@ -31,14 +32,14 @@ constexpr size_t kPsramQueueMaxEntries = 6;
 constexpr size_t kPsramPoolSize = 7;
 constexpr size_t kPsramPoolBufferSize = 480044U;
 
-// Per-day pending-upload list on SD: /pending/YYYY/MM/DD/upload_list (append-only)
+// Per-day pending-upload list on SD: /pending/YYYY/MM/DD/upload_list
 // and upload_list.idx (0-based line cursor; incremented on successful upload).
 constexpr const char* kUploadListFileName = "upload_list";
 constexpr const char* kUploadListIndexFileName = "upload_list.idx";
 
 // PSRAM queue functions
 bool psramQueue_begin();
-bool psramQueue_addRecording(uint8_t* data, size_t dataSize, uint32_t durationMs, float peakDb, time_t recordedAtEpoch, unsigned long recordedAtMs);
+bool psramQueue_addRecording(uint8_t* data, size_t dataSize, uint32_t durationMs, float peakDb, time_t recordedAtEpoch, uint64_t recordedAtMs, bool suffix);
 PsramQueueEntry* psramQueue_getNextEntry();
 void psramQueue_finishAttempt(PsramQueueEntry* entry);
 void psramQueue_releaseEntry(PsramQueueEntry* entry);
@@ -52,8 +53,13 @@ uint8_t *psramPool_take();
 
 void psramPool_return(uint8_t *ptr);
 
-// Append a pending WAV basename to that day's SD upload_list. Source of truth is the card, not RAM.
-bool uploadList_addPending(const char* fullWavPath);
+// Caller holds the pending directory lock when choosing a destination.
+String pendingRecordingTarget(time_t epoch, uint64_t startMs);
+void uploadQueue_correctClock();
+
+// Only uploadable WAVs count as pending. Local-only fallback files get
+// a comment for clock correction, invisible to upload selection.
+bool uploadList_recordFinalized(const char* fullWavPath, bool upload);
 
 // Advance that day's upload_list.idx past basename after a successful upload (no list rewrite).
 bool uploadList_removePending(const char* fullWavPath);
