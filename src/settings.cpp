@@ -4551,7 +4551,7 @@ void settings_processSerial()
                     cmds.add("save"); cmds.add("load"); cmds.add("export"); cmds.add("import <json>");
                     cmds.add("config <json>"); cmds.add("pushsettings"); cmds.add("pullsettings");
                     cmds.add("autoconfig"); cmds.add("reboot"); cmds.add("factoryreset");
-                    cmds.add("maintenance"); cmds.add("makeindex"); cmds.add("pushlogs");
+                    cmds.add("maintenance"); cmds.add("makeindex"); cmds.add("pushlogs [today|yesterday|YYYY-MM-DD|all] [0-3]");
                     cmds.add("format"); cmds.add("time"); cmds.add("status"); cmds.add("status_short");
                     cmds.add("summary"); cmds.add("ip");
                     cmds.add("updatesounds");
@@ -5401,30 +5401,11 @@ void settings_processSerial()
                 }
                 else if (cmd == "PUSHLOGS" || cmd == "UPLOADLOGS" || cmd == "PUSHLOG" || cmd == "UPLOADLOG")
                 {
-                    if (!isStorageModeSdCard()) { cliError(ERR_HW_ERROR, "SD card not available"); RELEASE_AND_BREAK(); break; }
-                    
-                    String logPath = getLatestLogPath();
-                    if (logPath.isEmpty())
-                    {
-                        cliError(ERR_HW_ERROR, "time not synced, cannot determine log path");
-                        RELEASE_AND_BREAK();
-                        break;
-                    }
-                    if (!sd_bus::exists(logPath))
-                    {
-                        cliError(ERR_HW_ERROR, String("log file not found: ") + logPath);
-                        RELEASE_AND_BREAK();
-                        break;
-                    }
-                    
-                    if (uploadLogFile(logPath))
-                    {
-                        cliOk("path", logPath);
-                    }
-                    else
-                    {
-                        cliError(ERR_HW_ERROR, "could not upload log file");
-                    }
+                    String rest = (firstSpace == -1) ? String() : line.substring(firstSpace + 1);
+                    rest.trim();
+                    const char *error = network_queueLogUpload(rest.c_str());
+                    if (error) cliError(ERR_HW_ERROR, error);
+                    else cliOk("queued", rest.length() ? rest : String("today"));
                 }
                 else if (cmd == "FORMAT" || cmd == "FORMATSD" || cmd == "FORMATSDCARD")
                 {

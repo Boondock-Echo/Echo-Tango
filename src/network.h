@@ -37,6 +37,10 @@ bool network_canUploadAudio(); // True when the configured upload selection has 
 /// Empty string if last uploadAudioFile succeeded; otherwise short reason (wifi, open_failed, last server error key, etc.).
 const char* network_getLastUploadFailureReason();
 bool uploadLogFile(const String &logFilePath);
+bool network_isLogUploading();
+const char *network_queueLogUpload(const char *args); // Null on acceptance, otherwise error.
+bool network_serviceManualLogs(); // NetworkTask only; true while a manual job is pending.
+void network_serviceDailyLogs(); // NetworkTask only; after audio and event service.
 void sendEvent(const String &type, const String &message, JsonObject *settings = nullptr);
 
 // Settings synchronization helpers

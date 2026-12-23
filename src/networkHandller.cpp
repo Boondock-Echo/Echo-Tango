@@ -25,7 +25,7 @@ namespace {
 
 bool networkHandler_isUploading()
 {
-    return s_uploadBusy;
+    return s_uploadBusy || network_isLogUploading();
 }
 
 static std::atomic<bool> s_uploadPausedForLiveAudio{false};
@@ -406,6 +406,8 @@ void networkTask(void *pvParameters)
             const bool handledUpload = handleUploadOne();
             if (!g_networkTaskShutdownRequested && !handledUpload)
                 network_drainEvents();
+            if (!g_networkTaskShutdownRequested && !handledUpload && !network_serviceManualLogs())
+                network_serviceDailyLogs();
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
