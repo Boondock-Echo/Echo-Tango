@@ -61,7 +61,7 @@ AppSettings appSettings = []() {
     settings.audio.audioThreshold = DEFAULT_AUDIO_THRESHOLD;
     settings.audio.preRecordMs = DEFAULT_AUDIO_PRE_RECORD_MS;
     settings.audio.minRecordingMs = DEFAULT_AUDIO_MIN_RECORDING_MS;
-    if(DEFAULT_SD_USE_SD_CARD && DEFAULT_SD_RECORD_TO_SD_CARD)
+    if (DEFAULT_SD_RECORD_TO_SD_CARD)
     {
         settings.audio.maxRecordingMs = DEFAULT_AUDIO_MAX_SD_RECORDING_MS;
     }
@@ -98,7 +98,6 @@ AppSettings appSettings = []() {
     settings.rtc.enabled = DEFAULT_RTC_ENABLED;
 
     // Initialize SD card settings (product-specific defaults — see config.h DEFAULT_SD_*)
-    settings.sdCard.useSdCard = DEFAULT_SD_USE_SD_CARD;
     settings.sdCard.recordToSdCard = DEFAULT_SD_RECORD_TO_SD_CARD;
     settings.sdCard.mode1bit = false;      // 4-bit mode (faster)
     settings.sdCard.frequency = 10000000;   // 10MHz
@@ -828,27 +827,11 @@ void storage_endClip()
 }
 
 // Only setup and MaintenanceTask may initiate a mount. A PSRAM clip can
-// continue during a mount. Disabling SD waits for the last SD clip to close.
+// continue during a mount.
 static bool initializeStorage(int attempts);
 
 void storage_service()
 {
-    if (!appSettings.sdCard.useSdCard)
-    {
-        g_storageMountRetryCount = 0;
-        g_lastStorageMountAttemptMs = 0;
-        if (g_storageMode != StorageMode::SD_CARD || networkHandler_isUploading()) return;
-        SdOwner expected = SdOwner::Idle;
-        if (!g_sdOwner.compare_exchange_strong(expected, SdOwner::Maintenance)) return;
-        g_storageMode = StorageMode::PSRAM;
-        g_sdCardRuntimeFailure = false;
-        g_storageHealthMetrics.mountStable = false;
-        sd_bus::unmount();
-        recorder_invalidatePendingDirectoryCache();
-        g_sdOwner = SdOwner::Idle;
-        logInfof("[Storage] SD disabled");
-        return;
-    }
     if (g_storageMode == StorageMode::SD_CARD || g_sdCardPermanentlyDisabled) return;
 
     const unsigned long now = millis();
@@ -881,10 +864,8 @@ bool storage_begin()
 
 static bool initializeStorage(int attempts)
 {
-    // Check if SD card should be used based on settings
-    bool shouldUseSdCard = appSettings.sdCard.useSdCard && !g_sdCardPermanentlyDisabled;
-    
-    if (shouldUseSdCard)
+    // Automatically use a mountable SD card.
+    if (!g_sdCardPermanentlyDisabled)
     {
         if (sd_bus::cardType() != CARD_NONE || initializeSdCardWithRetries(attempts))
         {
@@ -914,7 +895,7 @@ static bool initializeStorage(int attempts)
         }
     }
 
-    // SD card not available or disabled, check for PSRAM
+    // SD card not available, check for PSRAM
     #ifdef ESP32
     if (ESP.getPsramSize() > 0 && ESP.getFreePsram() > 0)
     {
@@ -1014,7 +995,7 @@ void storage_recordReadError()
 // Call this from maintenance task periodically
 void storage_handleRuntimeSdCardFailure()
 {
-    if (!g_sdCardRuntimeFailure || !appSettings.sdCard.useSdCard || g_sdOwner == SdOwner::Recording)
+    if (!g_sdCardRuntimeFailure || g_sdOwner == SdOwner::Recording)
     {
         return;
     }
@@ -1421,7 +1402,7 @@ bool isRecordingModePsram()
 
 bool isRecordingModeSdCard()
 {
-    return appSettings.sdCard.useSdCard && appSettings.sdCard.recordToSdCard && isStorageModeSdCard();
+    return appSettings.sdCard.recordToSdCard && isStorageModeSdCard();
 }
 
 bool hasSdCardRecordingError()

@@ -480,7 +480,6 @@ See `settings.cpp` (`STATUS` handler) for the authoritative field set.
   "fw": "<firmware_version>",
   "ss": "<wifi_ssid>"|"",
   "rte": true|false,
-  "usc": true|false,
   "rsc": true|false,
   "oh": <timezone_offset_hours>,
   "wtp": <wifi_tx_power>,
@@ -663,9 +662,10 @@ Four endpoints (`kApiEndpointCount` = 4): **0** Ohio, **1** Oregon, **2** Virgin
 
 ### SD Card Settings (`s` object)
 
+An available SD card is mounted automatically.
+
 | Code | Full Name | Type | Description |
 |------|-----------|------|-------------|
-| `usc` | useSdCard | boolean | Enable SD card usage |
 | `rsc` | recordToSdCard | boolean | Record audio to SD card |
 | `m1b` | mode1bit | boolean | Use 1-bit SD bus mode |
 | `frq` | frequency | integer | SD card bus clock frequency (1-20 MHz) |
@@ -734,7 +734,6 @@ In `config` type messages, these codes are used:
 |------|-----------|---------|
 | `ss` | ssid | `wifi[0].ssid` |
 | `rte` | rtcEnabled | `rtc.enabled` |
-| `usc` | useSdCard | `sdCard.useSdCard` |
 | `rsc` | recordToSdCard | `sdCard.recordToSdCard` |
 | `oh` | offsetHours | `timezone.offsetHours` |
 | `wtp` | wifiTxPower | `wifiTxPower` |

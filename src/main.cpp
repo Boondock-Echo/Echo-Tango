@@ -25,6 +25,7 @@
 #include "health.h"
 #include "networkHandller.h"
 #include "sd_bus.h"
+#include "sd_firmware_update.h"
 #if defined(ECHO)
 #include "echo_led.h"
 #include "echo_keypad.h"
@@ -368,7 +369,6 @@ void sendConfigMessage(bool mutexAlreadyHeld)
     }
     
     generalDoc["rte"] = appSettings.rtc.enabled;
-    generalDoc["usc"] = appSettings.sdCard.useSdCard;
     generalDoc["oh"] = appSettings.timezone.offsetHours;
     generalDoc["wtp"] = appSettings.wifiTxPower;
     generalDoc["mc"] = getDeviceId();
@@ -867,6 +867,9 @@ void setup()
         
     if (storage_begin())
     {
+        if (isStorageModeSdCard())
+            sdFirmwareUpdateAtBoot();
+
         //Initialize in-memory queue PSRAM even if SD card is available.
         psramQueue_begin();
 
@@ -885,6 +888,14 @@ void setup()
         // System can continue but cannot record
     }
     
+    // Identify this boot in the SD log before attempting Wi-Fi connections.
+    if (isStorageModeSdCard())
+    {
+        logFileInfof("[Startup] firmware=%s mac=%s session=%s reset=%s (%d)",
+                     FIRMWARE, getDeviceId().c_str(), getSessionId().c_str(),
+                     reasonStr, static_cast<int>(reason));
+    }
+
     // Log startup errors for SD card and WiFi
     if (isSdCardPermanentlyDisabled())
     {

@@ -41,6 +41,9 @@ void logLocalWarnf(const char *format, ...);
  
 void logInfof(const char *format, ...);
  
+// Write informational diagnostics only to the existing buffered SD log.
+void logFileInfof(const char *format, ...);
+
 void logDebugf(const char *format, ...);
 
 void logEventf(const char *format, ...);

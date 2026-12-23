@@ -342,11 +342,8 @@ Type: object.
 Top-level key: **`s`** (short) or **`sdCard`** (legacy).  
 Type: object.
 
-- **`usc` / `useSdCard`**  
-  - **Short key**: `usc`  
-  - **Legacy key**: `useSdCard`  
-  - **Type**: boolean  
-  - **Description**: Enables SD card usage in general (mounting, space checks, etc.).
+An available SD card is mounted automatically. Legacy `usc` / `useSdCard`
+values are ignored. See [SD firmware update](SD_FIRMWARE_UPDATE.md).
 
 - **`rsc` / `recordToSdCard`**  
   - **Short key**: `rsc`  

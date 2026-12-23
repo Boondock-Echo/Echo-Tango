@@ -185,7 +185,6 @@ namespace JsonKeys {
     // Saved sda/scl keys are ignored. ECHO has no external RTC.
 
     // SD Card fields
-    constexpr const char* USE_SD_CARD = "usc";
     constexpr const char* RECORD_TO_SD_CARD = "rsc";
     constexpr const char* MODE_1BIT = "m1b";
     constexpr const char* FREQUENCY = "frq";
@@ -1246,7 +1245,6 @@ static void appSettingsToJson(DynamicJsonDocument &doc)
 
     // sdCard
     JsonObject sdCard = doc.createNestedObject(JsonKeys::SD_CARD);
-    sdCard[JsonKeys::USE_SD_CARD] = appSettings.sdCard.useSdCard;
     sdCard[JsonKeys::RECORD_TO_SD_CARD] = appSettings.sdCard.recordToSdCard;
     sdCard[JsonKeys::MODE_1BIT] = appSettings.sdCard.mode1bit;
     sdCard[JsonKeys::FREQUENCY] = appSettings.sdCard.frequency;
@@ -1413,17 +1411,6 @@ static bool jsonToAppSettings(const JsonObject &root)
     if (hasSdCard && (root.containsKey(JsonKeys::SD_CARD) ? root[JsonKeys::SD_CARD].is<JsonObject>() : root["sdCard"].is<JsonObject>()))
     {
         JsonObject sdCard = root.containsKey(JsonKeys::SD_CARD) ? root[JsonKeys::SD_CARD].as<JsonObject>() : root["sdCard"].as<JsonObject>();
-        if (sdCard.containsKey(JsonKeys::USE_SD_CARD) || sdCard.containsKey("useSdCard"))
-        {
-            bool newValue = sdCard.containsKey(JsonKeys::USE_SD_CARD) ? sdCard[JsonKeys::USE_SD_CARD].as<bool>() : sdCard["useSdCard"].as<bool>();
-            if (appSettings.sdCard.useSdCard != newValue)
-            {
-                logSettingChange("sdCard.useSdCard",
-                                 boolToString(appSettings.sdCard.useSdCard),
-                                 boolToString(newValue));
-                appSettings.sdCard.useSdCard = newValue;
-            }
-        }
         if (sdCard.containsKey(JsonKeys::RECORD_TO_SD_CARD) || sdCard.containsKey("recordToSdCard"))
         {
             bool newValue = sdCard.containsKey(JsonKeys::RECORD_TO_SD_CARD) ? sdCard[JsonKeys::RECORD_TO_SD_CARD].as<bool>() : sdCard["recordToSdCard"].as<bool>();
@@ -1558,7 +1545,7 @@ static bool jsonToAppSettings(const JsonObject &root)
                 newValue = (DEFAULT_AUDIO_MIN_RECORDING_MS);
             }
 
-            if (appSettings.sdCard.useSdCard && appSettings.sdCard.recordToSdCard)
+            if (appSettings.sdCard.recordToSdCard)
             {
                 if (newValue > DEFAULT_AUDIO_MAX_SD_RECORDING_MS)
                 {
@@ -2394,14 +2381,11 @@ bool settings_save()
         }
     }
     
-    // Send settings updated event if save was successful
-    if (ok)
+    // Queue a push only after a successful local NVS save.
+    // Server-originated updates already suppress setting change events.
+    if (ok && !g_suppressSettingChangeEvents)
     {
-        DynamicJsonDocument eventData(256);
-        eventData["message"] = "Settings updated";
-        String eventMessage;
-        serializeJson(eventData, eventMessage);
-        // sendEvent("settings_updated", eventMessage);
+        health_requestSettingsPush();
     }
     
     return ok;
@@ -3034,7 +3018,7 @@ bool settings_applyJsonFromServer(const String &json)
 }
 
 // Internal helper: send a per-setting change event to the server.
-// Uses /api/v1/events via sendEvent("setting_changed", ...).
+// Uses /api/events via sendEvent("setting_changed", ...).
 static void sendSettingChangeEvent(const char *key,
                                    const String &oldValue,
                                    const String &newValue,
@@ -3617,8 +3601,6 @@ String settings_getParam(const String &param)
     if (lowerParam == "rtc.enabled")
         return String(appSettings.rtc.enabled ? "true" : "false");
 
-    if (lowerParam == "sdcard.usesdcard")
-        return String(appSettings.sdCard.useSdCard ? "true" : "false");
     if (lowerParam == "sdcard.recordtosdcard")
         return String(appSettings.sdCard.recordToSdCard ? "true" : "false");
     if (lowerParam == "sdcard.mode1bit")
@@ -3881,7 +3863,7 @@ bool settings_setParam(const String &param, const String &value)
             newValue = (DEFAULT_AUDIO_MIN_RECORDING_MS);
         }
 
-        if (appSettings.sdCard.useSdCard && appSettings.sdCard.recordToSdCard)
+        if (appSettings.sdCard.recordToSdCard)
         {
             if (newValue > DEFAULT_AUDIO_MAX_SD_RECORDING_MS)
             {
@@ -4241,21 +4223,6 @@ bool settings_setParam(const String &param, const String &value)
         return settings_save();
     }
 
-    if (lowerParam == "sdcard.usesdcard")
-    {
-        String v = value;
-        v.toLowerCase();
-        bool newValue = (v == "1" || v == "true" || v == "yes" || v == "on");
-        if (appSettings.sdCard.useSdCard == newValue)
-        {
-            return true;
-        }
-        logSettingChange("sdCard.useSdCard",
-                         boolToString(appSettings.sdCard.useSdCard),
-                         boolToString(newValue));
-        appSettings.sdCard.useSdCard = newValue;
-        return settings_save();
-    }
     if (lowerParam == "sdcard.recordtosdcard")
     {
         String v = value;
@@ -4683,7 +4650,12 @@ void settings_processSerial()
                         payload = payload.substring(0, jsonEnd + 1);
                     }
 
+                    // USB imports originate from Edge; do not echo saved settings back.
+                    const bool previousSuppress = g_suppressSettingChangeEvents;
+                    g_suppressSettingChangeEvents = true;
+                    settings_clearDebounce();
                     bool ok = settings_updateAllFromJson(payload, false);
+                    g_suppressSettingChangeEvents = previousSuppress;
                     if (ok)
                     {
                         cliOk();

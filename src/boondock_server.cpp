@@ -1971,7 +1971,6 @@ static void handleMainHomeSummary()
     }
     
     // Storage configuration details (for KPIs)
-    doc["sdCardEnabled"] = appSettings.sdCard.useSdCard;
     doc["sdCardMode"] = appSettings.sdCard.mode1bit ? "1-bit" : "4-bit";
     doc["sdCardFrequencyHz"] = appSettings.sdCard.frequency;
     
@@ -2238,7 +2237,7 @@ static void handleMainAudioDefaults()
     settings_setParam("audio.audioThreshold",              String(DEFAULT_AUDIO_THRESHOLD));
     settings_setParam("audio.preRecordMs",                 String(DEFAULT_AUDIO_PRE_RECORD_MS));
     settings_setParam("audio.minRecordingMs",              String(DEFAULT_AUDIO_MIN_RECORDING_MS));
-    if(DEFAULT_SD_USE_SD_CARD && DEFAULT_SD_RECORD_TO_SD_CARD)
+    if (DEFAULT_SD_RECORD_TO_SD_CARD)
     {
         settings_setParam("audio.maxRecordingMs",          String(DEFAULT_AUDIO_MAX_SD_RECORDING_MS));
     }
@@ -2286,8 +2285,7 @@ static void handleMainAudioSave()
         return;
     }
     
-    // Let maintenance push the settings without blocking the local HTTP server.
-    health_requestSettingsPush();
+    // settings_save() has already queued the background push.
     DynamicJsonDocument responseDoc(128);
     responseDoc["saved"] = true;
     responseDoc["pushed"] = false;
@@ -2379,7 +2377,6 @@ static void handleMainSdCardSettings()
         return;
     
     DynamicJsonDocument doc(512);
-    doc["useSdCard"] = appSettings.sdCard.useSdCard;
     doc["recordToSdCard"] = appSettings.sdCard.recordToSdCard;
     doc["mode1bit"] = appSettings.sdCard.mode1bit;
     doc["frequency"] = appSettings.sdCard.frequency;
@@ -3085,9 +3082,8 @@ static void handleMainAdvancedSetDefault()
     // RTC is left unchanged. The enable flag is a board fact (TANGO on, ECHO off),
     // not a user setting, and the I2C pins are fixed in firmware.
 
-    // Reset SD card settings to product defaults (TANGO: off; ECHO: on)
+    // Reset SD recording and bus settings to product defaults.
     JsonObject sdCard = doc["s"];
-    sdCard["usc"] = DEFAULT_SD_USE_SD_CARD;
     sdCard["rsc"] = DEFAULT_SD_RECORD_TO_SD_CARD;
     sdCard["m1b"] = false;
     sdCard["frq"] = 10000000;

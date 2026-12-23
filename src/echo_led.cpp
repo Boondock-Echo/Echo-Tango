@@ -174,8 +174,6 @@ namespace
         // We derive the legacy states from current firmware signals + new settings.
 
         const bool storageOk = ensureStorage();
-        const bool usingSd = isStorageModeSdCard();
-        const bool sdWanted = appSettings.sdCard.useSdCard;
 
         const bool hasCreds = network_hasAnyWiFiCredentials();
         const bool wifiConnected = WiFi.isConnected();
@@ -189,7 +187,7 @@ namespace
         // 1) DND mode in legacy forced all OFF (not currently implemented) -> skip
 
         // 2) SD init error (legacy APP_STATE_INIT_SD_ERROR)
-        if (!storageOk || (sdWanted && !usingSd))
+        if (!storageOk || hasSdCardRecordingError())
         {
             setLEDStateInternal(LED_APP, LED_FLASHING, RED, 2000, 1000);
             setLEDStateInternal(LED_NETWORK, LED_FLASHING, RED, 2000, 1000);

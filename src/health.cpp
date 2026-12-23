@@ -397,6 +397,11 @@ void maintenanceTask(void *pvParameters)
     const unsigned long kHealthStartupDelayMs = THIRTY_SECONDS_MS;
     const unsigned long kPeriodicHealthIntervalMs = ONE_MINUTE_MS;
     
+    // Reuse existing health samples for a compact SD report every five minutes.
+    constexpr unsigned long kSdHealthIntervalMs = 5UL * ONE_MINUTE_MS;
+    unsigned long lastSdHealthMs = 0;
+    bool sdHealthSent = false;
+
     // Yearly summary loading (2 minutes after WiFi connects)
     static bool yearlySummaryLoaded = false;
     static unsigned long wifiConnectedAtMs = 0;
@@ -412,6 +417,30 @@ void maintenanceTask(void *pvParameters)
         unsigned long now = millis();
         
         storage_service();
+
+        // Local diagnostics also run on unprovisioned devices.
+        health_performance_sample();
+        const bool healthCheckDue = now - lastHealthCheckMs >= kHealthCheckIntervalMs;
+        if (healthCheckDue)
+        {
+            lastHealthCheckMs = now;
+            updateTaskHealthMetrics(g_healthMetrics.recordTaskHealth, recordTaskHandle, "RecordTask", 8192);
+            updateTaskHealthMetrics(g_healthMetrics.uploadTaskHealth, networkTaskHandle, "NetworkTask", kNetworkTaskStackSize);
+            updateTaskHealthMetrics(g_healthMetrics.serialTaskHealth, serialTaskHandle, "SerialTask", kSerialTaskStackSize);
+            updateTaskHealthMetrics(g_healthMetrics.maintenanceTaskHealth, maintenanceTaskHandle, "MaintenanceTask", 8192);
+            updateTaskHealthMetrics(g_healthMetrics.webServerTaskHealth, webServerTaskHandle, "WebServer", 8192);
+        }
+
+        // SD diagnostics do not require Wi-Fi credentials or the serial mutex.
+        if (isStorageModeSdCard() && appSettings.log.fileInfo &&
+            ((!sdHealthSent && now >= kHealthStartupDelayMs) ||
+             (sdHealthSent && now - lastSdHealthMs >= kSdHealthIntervalMs)))
+        {
+            health_performance_logToSd();
+            lastSdHealthMs = now;
+            sdHealthSent = true;
+        }
+
         if (!network_hasAnyWiFiCredentials())
         {
             vTaskDelay(pdMS_TO_TICKS(1000));
@@ -426,14 +455,10 @@ void maintenanceTask(void *pvParameters)
         {
             system_requestGracefulReboot("cloud_path_60min");
         }
-        
-        health_performance_sample();
 
-        // Health check (every 30 seconds)
-        if (now - lastHealthCheckMs >= kHealthCheckIntervalMs)
+        // Network and storage health checks (every 30 seconds)
+        if (healthCheckDue)
         {
-            lastHealthCheckMs = now;
-            
             esp_task_wdt_reset(); // Feed watchdog at start of health check block
             network_updateRssi();
             storage_updateHealthMetrics();
@@ -441,14 +466,7 @@ void maintenanceTask(void *pvParameters)
             // Handle SD card runtime failures (retry with exponential backoff, reboot after 10 min)
             storage_handleRuntimeSdCardFailure();
             
-            // Update task health metrics
-            updateTaskHealthMetrics(g_healthMetrics.recordTaskHealth, recordTaskHandle, "RecordTask", 8192);
-            updateTaskHealthMetrics(g_healthMetrics.uploadTaskHealth, networkTaskHandle, "NetworkTask", kNetworkTaskStackSize);
-            updateTaskHealthMetrics(g_healthMetrics.serialTaskHealth, serialTaskHandle, "SerialTask", kSerialTaskStackSize);
-            updateTaskHealthMetrics(g_healthMetrics.maintenanceTaskHealth, maintenanceTaskHandle, "MaintenanceTask", 8192);
-            updateTaskHealthMetrics(g_healthMetrics.webServerTaskHealth, webServerTaskHandle, "WebServer", 8192);
-            
-            esp_task_wdt_reset(); // Feed watchdog after task health updates (before potentially long operations)
+            esp_task_wdt_reset(); // Feed watchdog before potentially long task recovery
             
             // Auto-restart tasks if they've stopped
             auto restartTaskIfNeeded = [&](TaskHealthMetrics& metrics, TaskHandle_t& handle, 
