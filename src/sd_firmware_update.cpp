@@ -11,13 +11,13 @@
 #include "sd_bus.h"
 
 namespace {
-constexpr const char* kFirmwarePath = "/firmware.bin";
+constexpr const char* kFirmwarePath = "/firmware/firmware.bin";
 
 // Stage the file under the target partition's name before activating the image.
 // Only that partition's newly running firmware can finish naming the archive.
 void pendingPath(const esp_partition_t* partition, char (&path)[64])
 {
-    std::snprintf(path, sizeof(path), "/firmware.pending.%s", partition->label);
+    std::snprintf(path, sizeof(path), "/firmware/firmware.pending.%s", partition->label);
 }
 
 bool renameReplacing(const char* from, const char* to)
@@ -44,7 +44,7 @@ void archiveRunningFirmware()
     // FIRMWARE is FIRMWARE_PREFIX followed by '-' and the version string.
     const char* firmware = FIRMWARE;
     char archive[96];
-    std::snprintf(archive, sizeof(archive), "/firmware.%s.%s",
+    std::snprintf(archive, sizeof(archive), "/firmware/firmware.%s.%s",
                   FIRMWARE_PREFIX, firmware + sizeof(FIRMWARE_PREFIX));
     if (renameReplacing(pending, archive))
         logInfof("[Firmware] SD update archived as %s", archive);
