@@ -3188,7 +3188,7 @@ void network_serviceDailyLogs()
 }
 
 // Push full settings JSON to the API server using multipart/form-data:
-// POST /api/v1/settings with fields:
+// POST /api/settings with fields:
 //   mac_address = <deviceId>
 //   settings    = <JSON string>
 bool network_tryBeginSettingsSync()
@@ -3269,7 +3269,7 @@ bool network_pushSettingsToServer(const String &settingsJson)
 
 		logDebugf("[Settings] Connected to endpoint %zu for settings push", idx);
 
-		String requestLine = "POST /api/v1/settings HTTP/1.1";
+		String requestLine = "POST /api/settings HTTP/1.1";
 		String headers = "Host: " + String(endpoint.host) + ":" + String(endpointPort) + "\r\n";
 		headers += "User-Agent: " + String(getUserAgentString()) + "\r\n";
 		headers += getApiAuthorizationHeader();
@@ -3379,7 +3379,7 @@ bool network_pushSettingsToServer(const String &settingsJson)
 }
 
 // Fetch settings JSON from API server:
-// GET /api/v1/settings/{mac_address}
+// GET /api/settings/{mac_address}
 // On success, outSettingsJson will contain the response body (JSON).
 bool network_pullSettingsFromServer(String &outSettingsJson)
 {
@@ -3415,7 +3415,7 @@ bool network_pullSettingsFromServer(String &outSettingsJson)
 		const unsigned long attemptStartMs = millis();
 
 		// Log API endpoint attempt with endpoint URL and device ID
-		String endpointUrl = String("http://") + String(endpoint.host) + ":" + String(endpointPort) + "/api/v1/settings/" + deviceId;
+		String endpointUrl = String("http://") + String(endpoint.host) + ":" + String(endpointPort) + "/api/settings/" + deviceId;
 		logDebugf("[Network] Pulling settings from API: %s\n", deviceId.c_str());
 
 		// Small delay before connection to avoid rate limiting (space out requests)
@@ -3439,7 +3439,7 @@ bool network_pullSettingsFromServer(String &outSettingsJson)
 
 		logDebugf("[Settings] Connected to endpoint %zu for settings pull", idx);
 
-		String requestPath = "/api/v1/settings/" + deviceId;
+		String requestPath = "/api/settings/" + deviceId;
 		String requestLine = "GET " + requestPath + " HTTP/1.1";
 		String headers = "Host: " + String(endpoint.host) + ":" + String(endpointPort) + "\r\n";
 		headers += "User-Agent: " + String(getUserAgentString()) + "\r\n";

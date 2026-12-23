@@ -46,9 +46,9 @@ void sendEvent(const String &type, const String &message, JsonObject *settings =
 // Settings synchronization helpers
 bool network_tryBeginSettingsSync();
 void network_endSettingsSync();
-// Push full settings JSON to API server via /api/v1/settings (multipart/form-data)
+// Push full settings JSON to API server via /api/settings (multipart/form-data)
 bool network_pushSettingsToServer(const String &settingsJson);
-// Pull settings JSON from API server via /api/v1/settings/{mac_address}
+// Pull settings JSON from API server via /api/settings/{mac_address}
 bool network_pullSettingsFromServer(String &outSettingsJson);
 void network_invalidateApiEndpoints();
 bool network_areAllEndpointsDead(); // Returns true if all enabled endpoints are dead (callers handle logging)

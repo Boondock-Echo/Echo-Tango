@@ -39,7 +39,7 @@
 
 #define DEFAULT_AUDIO_UPLOAD_PATH "/api/audio/upload"
 #define DEFAULT_EVENT_PATH "/api/events"
-#define DEFAULT_LOG_UPLOAD_PATH "/api/upload/logs"
+#define DEFAULT_LOG_UPLOAD_PATH "/api/logs/upload"
 #define DEFAULT_FIRMWARE_CHECK_PATH "/api/firmware/check"
 #define DEFAULT_AUDIO_UPLOAD_USE_SSL false
 #define DEFAULT_UPLOAD_QUEUE_DEPTH 4
