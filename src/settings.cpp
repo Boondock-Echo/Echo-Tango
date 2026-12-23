@@ -3034,7 +3034,7 @@ bool settings_applyJsonFromServer(const String &json)
 }
 
 // Internal helper: send a per-setting change event to the server.
-// Uses /api/v1/events via sendEvent("setting_changed", ...).
+// Uses /api/events via sendEvent("setting_changed", ...).
 static void sendSettingChangeEvent(const char *key,
                                    const String &oldValue,
                                    const String &newValue,

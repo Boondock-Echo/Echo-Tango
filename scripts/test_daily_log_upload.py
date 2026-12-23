@@ -87,8 +87,8 @@ static void ensureUploadResources(){}
 static void ensureApiEndpoints(){}
 #define SD_BUS_LOCK_TIMEOUT_MS 500UL
 #define FILE_READ "r"
-#define DEFAULT_LOG_UPLOAD_PATH "/api/v1/upload/logs"
-#define DEFAULT_EVENT_PATH "/api/v1/events"
+#define DEFAULT_LOG_UPLOAD_PATH "/api/logs/upload"
+#define DEFAULT_EVENT_PATH "/api/events"
 static size_t dataSize=4500;
 static int probes=0, opens=0, closes=0, reads=0, connects=0;
 static bool sdReadError=false, shortReads=false, openError=false, sdGuardError=false, tcpWriteError=false;
@@ -224,7 +224,7 @@ int main(int argc,char **argv){
         assert(opens==1&&closes==1);
         if(ok){
             assert(result.size==dataSize&&result.status==200);
-            assert(wire.find("POST /api/v1/upload/logs HTTP/1.1\r\n")==0);
+            assert(wire.find("POST /api/logs/upload HTTP/1.1\r\n")==0);
             assert(wire.find("filename=\"2026-12-20.LOG\"")!=string::npos);
             size_t sep=wire.find("\r\n\r\n");
             size_t cl=wire.find("Content-Length: ");
@@ -280,9 +280,9 @@ int main(int argc,char **argv){
             const int files=c=="manual_all"?2:1;
             assert(connects==0&&directConnects==files+1&&authHeaderCalls==0);
             assert(g_manualLogJob.uploaded==static_cast<uint32_t>(files));
-            assert(wires[0].find("POST /api/v1/events HTTP/1.0\r\n")==0);
+            assert(wires[0].find("POST /api/events HTTP/1.0\r\n")==0);
             assert(wires[0].find("Authorization:")==string::npos);
-            for(int i=1;i<=files;++i){assert(wires[i].find("POST /api/v1/upload/logs HTTP/1.1\r\n")==0);assert(wires[i].find("Authorization: Bearer alternate-only\r\n")!=string::npos);}
+            for(int i=1;i<=files;++i){assert(wires[i].find("POST /api/logs/upload HTTP/1.1\r\n")==0);assert(wires[i].find("Authorization: Bearer alternate-only\r\n")!=string::npos);}
             for(const auto &host:directHosts)assert(host=="alternate");
             assert(!token&&!eligible&&apiEndpointStates[3].dead&&!appSettings.upload.enabled[3]);
         }else{
