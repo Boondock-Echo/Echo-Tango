@@ -435,6 +435,12 @@ namespace
 
     void commitLineLocked(LogLevel level = LogLevel::INFO)
     {
+        // A message may already end in a newline. Do not write a second, empty line.
+        if (g_lineBuffer.isEmpty())
+        {
+            return;
+        }
+
         // Store error before committing if it's an error/fatal
         if (level == LogLevel::FATAL || level == LogLevel::ERROR)
         {
@@ -884,6 +890,24 @@ void logInfof(const char *format, ...)
     dispatchLog(String(buffer), true, false, LogLevel::INFO);
 }
  
+
+// Periodic SD diagnostics must not add serial or cloud-event traffic.
+void logFileInfof(const char *format, ...)
+{
+    if (format == nullptr || !shouldLogToFile(LogLevel::INFO))
+    {
+        return;
+    }
+
+    char buffer[kPrintfScratchSize];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+
+    buffer[kPrintfScratchSize - 1] = '\0';
+    logWriteToBuffer(String(buffer), true, LogLevel::INFO);
+}
 
 void logDebugf(const char *format, ...)
 {

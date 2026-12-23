@@ -4680,7 +4680,12 @@ void settings_processSerial()
                         payload = payload.substring(0, jsonEnd + 1);
                     }
 
+                    // USB imports originate from Edge; do not echo saved settings back.
+                    const bool previousSuppress = g_suppressSettingChangeEvents;
+                    g_suppressSettingChangeEvents = true;
+                    settings_clearDebounce();
                     bool ok = settings_updateAllFromJson(payload, false);
+                    g_suppressSettingChangeEvents = previousSuppress;
                     if (ok)
                     {
                         cliOk();

@@ -397,6 +397,11 @@ void maintenanceTask(void *pvParameters)
     const unsigned long kHealthStartupDelayMs = THIRTY_SECONDS_MS;
     const unsigned long kPeriodicHealthIntervalMs = ONE_MINUTE_MS;
     
+    // Reuse existing health samples for a compact SD report every five minutes.
+    constexpr unsigned long kSdHealthIntervalMs = 5UL * ONE_MINUTE_MS;
+    unsigned long lastSdHealthMs = 0;
+    bool sdHealthSent = false;
+
     // Yearly summary loading (2 minutes after WiFi connects)
     static bool yearlySummaryLoaded = false;
     static unsigned long wifiConnectedAtMs = 0;
@@ -562,6 +567,17 @@ void maintenanceTask(void *pvParameters)
             esp_task_wdt_reset(); // Feed watchdog at end of health check block
         }
         
+        // Log independently of the serial mutex and even while Wi-Fi is disconnected.
+        // The existing health block above has already updated the task metrics.
+        if (isStorageModeSdCard() && appSettings.log.fileInfo &&
+            ((!sdHealthSent && now >= kHealthStartupDelayMs) ||
+             (sdHealthSent && now - lastSdHealthMs >= kSdHealthIntervalMs)))
+        {
+            health_performance_logToSd();
+            lastSdHealthMs = now;
+            sdHealthSent = true;
+        }
+
         // Health message timing (always send, not just in CLI mode)
         if (!healthMessageSentOnStartup)
         {

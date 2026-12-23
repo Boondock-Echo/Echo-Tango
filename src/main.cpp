@@ -885,6 +885,14 @@ void setup()
         // System can continue but cannot record
     }
     
+    // Identify this boot in the SD log before attempting Wi-Fi connections.
+    if (isStorageModeSdCard())
+    {
+        logFileInfof("[Startup] firmware=%s mac=%s session=%s reset=%s (%d)",
+                     FIRMWARE, getDeviceId().c_str(), getSessionId().c_str(),
+                     reasonStr, static_cast<int>(reason));
+    }
+
     // Log startup errors for SD card and WiFi
     if (isSdCardPermanentlyDisabled())
     {
