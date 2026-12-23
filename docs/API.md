@@ -244,9 +244,10 @@ All parameter names are case-insensitive.
 
 ### SD Card
 
+An available SD card is mounted automatically.
+
 | Parameter | Type | Range | Description |
 |-----------|------|-------|-------------|
-| `sdCard.useSdCard` | bool | — | Enable SD card |
 | `sdCard.recordToSdCard` | bool | — | Record audio to SD |
 | `sdCard.mode1bit` | bool | — | Use 1-bit SD mode |
 | `sdCard.frequency` | int | 1000000–20000000 | SD bus frequency |

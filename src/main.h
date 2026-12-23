@@ -58,7 +58,6 @@ struct RtcSettings {
 };
 
 struct SdCardSettings {
-    bool useSdCard;
     bool recordToSdCard;
     bool mode1bit;
     uint32_t frequency;

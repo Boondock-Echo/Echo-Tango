@@ -178,12 +178,10 @@
 #define SD_BUS_LOCK_WAIT_SLICE_MS 50UL         // Lock-wait slice; WDT is reset each slice
 #define SD_BUS_MOUNT_LOCK_TIMEOUT_MS 20000UL   // Longer wait when mounting/unmounting the card
 
-// Default SD enablement: TANGO ships with SD off until enabled in Advanced; EDGE/ECHO default on (matches AppSettings init).
+// Product-specific recording defaults. SD storage is detected automatically.
 #if defined(TANGO)
-#define DEFAULT_SD_USE_SD_CARD false
 #define DEFAULT_SD_RECORD_TO_SD_CARD false
 #else
-#define DEFAULT_SD_USE_SD_CARD true
 #define DEFAULT_SD_RECORD_TO_SD_CARD true
 #endif
 

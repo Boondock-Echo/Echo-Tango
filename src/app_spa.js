@@ -142,8 +142,7 @@ const SETTINGS_HELP = {
     'net.wifiPassword': 'Password is the WiFi key for the selected SSID. It must match your router’s security settings. For open networks leave this field empty. Keep this value secure; anyone with the password can join your network.',
 
     // SD card
-    'sd.useSdCard': 'Enable SD Card turns on SD card support. When enabled, the device will attempt to mount and use an SD card for storage at boot. Disable this if you do not have a card installed or are troubleshooting SD-related issues.',
-    'sd.recordToSdCard': 'Record to SD Card saves audio recordings onto the SD card instead of internal memory. This is recommended when using large or long-term recording setups. Requires SD card support to be enabled and the card to mount successfully.',
+    'sd.recordToSdCard': 'Record to SD Card saves audio recordings onto the SD card instead of PSRAM when a card is mounted. Without a mounted card, recording falls back to PSRAM.',
     'sd.mode1bit': 'Use 1-bit Mode switches the SD interface to a slower but more compatible mode. Enable this if you see SD mount errors or instability. For best performance leave it off, which uses the default 4-bit mode on supported cards.',
     'sd.frequency': 'SD Card Communication Frequency controls how fast data is clocked to the SD card. Lower values improve compatibility but reduce speed; higher values are faster but may cause issues with some cards or wiring. 10 MHz is the default recommended value.',
     'sd.formatIfMountFailed': 'Format if Mount Failed will automatically format the SD card when mounting fails. This can recover a corrupted card but permanently deletes all data. Use with caution, and only when you have backups or accept data loss.',
@@ -248,7 +247,7 @@ const pageTemplates = {
                             <span class="info-value" id="storage-mode">--</span>
                         </div>
                         <div class="info-row">
-                            <span class="info-label">💾 SD Card Enabled:</span>
+                            <span class="info-label">💾 SD Card:</span>
                             <span class="info-value" id="sd-enabled">--</span>
                         </div>
                         <div class="info-row">
@@ -680,12 +679,7 @@ const pageTemplates = {
         </div>
         <div class="advanced-section">
             <h3>SD Card Settings</h3>
-            <div class="form-group">
-                <label>
-                    <input type="checkbox" id="sd-card-enabled"> Enable SD Card
-                    <span class="help-icon" data-help-key="sd.useSdCard">🛈</span>
-                </label>
-            </div>
+            <p class="form-help">An available SD card is mounted automatically.</p>
             <div id="sd-card-extra-settings">
                 <div class="form-group">
                     <label>
@@ -1614,7 +1608,7 @@ function updateRecordingsSummaryDetails(data) {
     const sh = document.getElementById('recordings-storage-hint');
     if (!sh) return;
     if (data.sdCardMounted === false) {
-        sh.textContent = 'SD card is not mounted. The recordings list lives on the SD card—insert a card, enable SD storage in settings, and reboot. PSRAM-only recordings do not appear here.';
+        sh.textContent = 'SD card is not mounted. Insert a card and reboot. PSRAM-only recordings do not appear here.';
     } else if (data.recordToSdCard === false) {
         sh.textContent = '“Record to SD card” is off. Turn it on in Advanced / SD settings to build the recordings catalog; PSRAM-only clips are not listed.';
     } else {
@@ -1716,15 +1710,15 @@ async function loadHomeData() {
             }
         }
         if (document.getElementById('sd-enabled')) {
-            if (typeof data.sdCardEnabled === 'boolean') {
-                document.getElementById('sd-enabled').textContent = data.sdCardEnabled ? 'Enabled' : 'Disabled';
+            if (typeof data.sdCardMounted === 'boolean') {
+                document.getElementById('sd-enabled').textContent = data.sdCardMounted ? 'Mounted' : 'Not mounted';
             } else {
                 document.getElementById('sd-enabled').textContent = '--';
             }
         }
         if (document.getElementById('sd-mode-speed')) {
             const el = document.getElementById('sd-mode-speed');
-            if (typeof data.sdCardEnabled === 'boolean' && !data.sdCardEnabled) {
+            if (data.sdCardMounted === false) {
                 el.textContent = 'N/A';
             } else if (data.sdCardMode && data.sdCardFrequencyHz) {
                 const mhz = (data.sdCardFrequencyHz / 1000000).toFixed(1).replace(/\.0$/, '');
@@ -4858,7 +4852,7 @@ function initAdvancedPage() {
         testSdCardBtn.addEventListener('click', testSdCard);
     }
 
-    ['sd-card-enabled', 'record-to-sd-card', 'sd-card-mode-select', 'sd-card-format-if-mount-failed'].forEach(function(id) {
+    ['record-to-sd-card', 'sd-card-mode-select', 'sd-card-format-if-mount-failed'].forEach(function(id) {
         const el = document.getElementById(id);
         if (el) el.addEventListener('change', setAdvancedDirty);
     });
@@ -4942,16 +4936,6 @@ function initAdvancedPage() {
     // After all loads, ensure Save is disabled until user changes something
     clearAdvancedDirty();
 
-    // Toggle SD extra settings visibility when enable checkbox changes
-    const sdEnableCheckbox = document.getElementById('sd-card-enabled');
-    if (sdEnableCheckbox) {
-        sdEnableCheckbox.addEventListener('change', function() {
-            const extra = document.getElementById('sd-card-extra-settings');
-            if (extra) {
-                extra.style.display = this.checked ? 'block' : 'none';
-            }
-        });
-    }
 }
 
 async function updateFirmware() {
@@ -5105,13 +5089,6 @@ async function loadSdCardSettings() {
         
         hideConnectionError();
         
-        if (data.useSdCard !== undefined) {
-            const checkbox = document.getElementById('sd-card-enabled');
-            if (checkbox) checkbox.checked = data.useSdCard;
-            const extra = document.getElementById('sd-card-extra-settings');
-            if (extra) extra.style.display = data.useSdCard ? 'block' : 'none';
-        }
-        
         if (data.recordToSdCard !== undefined) {
             const checkbox = document.getElementById('record-to-sd-card');
             if (checkbox) checkbox.checked = data.recordToSdCard;
@@ -5250,7 +5227,6 @@ async function saveWifiTxPowerSettings(skipConfirm) {
 async function saveSdCardSettings(skipConfirm) {
     if (connectionLost) return false;
     
-    const useSdCard = document.getElementById('sd-card-enabled')?.checked || false;
     const recordToSdCard = document.getElementById('record-to-sd-card')?.checked || false;
     const modeSelect = document.getElementById('sd-card-mode-select');
     let mode1bit = false;
@@ -5293,7 +5269,6 @@ async function saveSdCardSettings(skipConfirm) {
     try {
         // Save each setting individually using the existing settings API
         const settings = [
-            { param: 'sdcard.usesdcard', value: useSdCard ? 'true' : 'false' },
             { param: 'sdcard.recordtosdcard', value: recordToSdCard ? 'true' : 'false' },
             { param: 'sdcard.mode1bit', value: mode1bit ? 'true' : 'false' },
             { param: 'sdcard.frequency', value: frequency.toString() },
