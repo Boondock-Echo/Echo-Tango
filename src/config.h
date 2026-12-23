@@ -5,7 +5,7 @@
 #ifndef FIRMWARE_PREFIX
 #define FIRMWARE_PREFIX "TANGO"  // Default fallback
 #endif
-#define FIRMWARE FIRMWARE_PREFIX "-v2.0.0-beta.04"
+#define FIRMWARE FIRMWARE_PREFIX "-v2.0.0-beta.05"
 #define CONFIG_VERSION "1.0.0"
 
 // Human-readable product name for UI (browser title, sidebar, API field "product")
@@ -37,10 +37,10 @@
 
 #define DEFAULT_API_PORT 7001
 
-#define DEFAULT_AUDIO_UPLOAD_PATH "/api/v2/audio/upload"
-#define DEFAULT_EVENT_PATH "/api/v1/events"
-#define DEFAULT_LOG_UPLOAD_PATH "/api/v1/upload/logs"
-#define DEFAULT_FIRMWARE_CHECK_PATH "/api/v1/firmware/check"
+#define DEFAULT_AUDIO_UPLOAD_PATH "/api/audio/upload"
+#define DEFAULT_EVENT_PATH "/api/events"
+#define DEFAULT_LOG_UPLOAD_PATH "/api/upload/logs"
+#define DEFAULT_FIRMWARE_CHECK_PATH "/api/firmware/check"
 #define DEFAULT_AUDIO_UPLOAD_USE_SSL false
 #define DEFAULT_UPLOAD_QUEUE_DEPTH 4
 #define DEFAULT_UPLOAD_CONVERT_TO_MP3 true

@@ -30,6 +30,7 @@
 #include "common.h"
 #include "config.h"
 #include "logger.h"
+#include "nvs.h"
 #include "health.h"
 #include "main.h"
 #include "recorder.h"
@@ -1643,61 +1644,6 @@ static bool writeAudioUploadBuffer(int fd, const void *data, size_t length,
 	return true;
 }
 
-// Send the log upload buffer over TCP, handling partial writes and transient write failures.
-static bool writeUploadBuffer(WiFiClient *client, const uint8_t *data, size_t len)
-{
-	if (client == nullptr || data == nullptr || len == 0)
-	{
-		return true;
-	}
-
-	size_t offset = 0;
-	while (offset < len)
-	{
-		esp_task_wdt_reset();
-
-		const size_t toWrite = len - offset;
-		const int written = static_cast<int>(client->write(data + offset, toWrite));
-
-		if (written < 0)
-		{
-			logWarnf("[Upload] WiFiClient write returned %d, aborting immediately\n", written);
-			return false;
-		}
-
-		if (written == 0)
-		{
-			bool sent = false;
-			for (int retry = 0; retry < 3; ++retry)
-			{
-				const int retryWritten = static_cast<int>(client->write(data + offset, toWrite));
-				if (retryWritten < 0)
-				{
-					logWarnf("[Upload] WiFiClient write returned %d on retry, aborting immediately\n", retryWritten);
-					return false;
-				}
-				if (retryWritten > 0)
-				{
-					offset += static_cast<size_t>(retryWritten);
-					sent = true;
-					break;
-				}
-				esp_task_wdt_reset();
-			}
-			if (!sent)
-			{
-				logWarnf("[Upload] WiFiClient write returned 0 after 3 retries, aborting\n");
-				return false;
-			}
-			continue;
-		}
-
-		offset += static_cast<size_t>(written);
-	}
-
-	return true;
-}
-
 // Hard-drop a stalled upload socket. Never write more bytes (closing boundary, etc.)
 // after a timeout — print/write/stop can block past the 30s task WDT.
 static void dropUploadClient(WiFiClient *client)
@@ -2492,329 +2438,755 @@ bool uploadAudioFile(const UploadRequest &request, bool sendTags)
 	return overallResult;
 }
 
+namespace {
+constexpr uint32_t kLogDaySeconds = 86400;
+constexpr uint32_t kLogDiscoveryDays = 30;
+constexpr uint32_t kLogPollMs = 15000;
+constexpr uint32_t kLogRetryMs = 300000;
+constexpr size_t kLogMinDmaFree = 8192;
+constexpr size_t kLogMinDmaBlock = 2048;
+constexpr size_t kLogMinInternalFree = 32768;
+constexpr const char *kLogCursorKey = "uploaded_day";
+std::atomic<bool> g_logUploading{false};
+
+struct LogUploadResult
+{
+    const char *reason = "no_endpoint";
+    size_t size = 0;
+    int status = 0;
+};
+
+// The uploader and the CLI share the existing upload mutex and static buffer.
+struct LogUploadLock
+{
+    explicit LogUploadLock(bool automatic)
+    {
+        locked = uploadMutex != nullptr &&
+                 xSemaphoreTake(uploadMutex, automatic ? 0 : pdMS_TO_TICKS(5000)) == pdTRUE;
+        if (locked) g_logUploading.store(true);
+    }
+    ~LogUploadLock()
+    {
+        if (locked)
+        {
+            g_logUploading.store(false);
+            xSemaphoreGive(uploadMutex);
+        }
+    }
+    bool locked = false;
+};
+
+// Only the HTTP status line is needed. Do not accumulate the response body.
+static int readLogHttpStatus(WiFiClient &client, unsigned long timeoutMs)
+{
+    const unsigned long start = millis();
+    char line[64] = {};
+    size_t used = 0;
+    while (millis() - start < timeoutMs)
+    {
+        esp_task_wdt_reset();
+        if (client.available())
+        {
+            const int next = client.read();
+            if (next < 0) continue;
+            if (next == '\n')
+            {
+                // Require an HTTP/1.x status and a complete three-digit code.
+                if (used >= 12 && std::strncmp(line, "HTTP/1.", 7) == 0 &&
+                    (line[7] == '0' || line[7] == '1') && line[8] == ' ' &&
+                    line[9] >= '1' && line[9] <= '5' &&
+                    line[10] >= '0' && line[10] <= '9' &&
+                    line[11] >= '0' && line[11] <= '9' &&
+                    (used == 12 || line[12] == ' ' || line[12] == '\r'))
+                    return (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
+                return 0;
+            }
+            if (used < sizeof(line) - 1) line[used++] = static_cast<char>(next);
+        }
+        else
+        {
+            if (!client.connected()) break;
+            delay(10);
+        }
+    }
+    return 0;
+}
+
+// A temporary target belongs to a single manual job, never to normal auth.
+struct ManualLogTarget
+{
+    String host;
+    uint16_t port = 0;
+    String token;
+};
+
+// Bootstrap with a bounded HTTP/1.0 response (close-delimited, no chunking).
+// Reuse uploadBuffer while holding uploadMutex; no second SD or DMA buffer.
+static bool bootstrapLogTarget(ManualLogTarget &target, LogUploadResult &result)
+{
+    WiFiClient client;
+    const char *stage = nullptr;
+    result.reason = "log_auth_connect_failed";
+    if (connectApiSocket(client, target.host.c_str(), target.port, 3000, stage) != 0)
+        return false;
+    const String body = String("{\"mac_address\":\"") + getDeviceId() +
+        "\",\"event_type\":\"log_upload_requested\"}";
+    const String request = "POST " + String(DEFAULT_EVENT_PATH) + " HTTP/1.0\r\nHost: " +
+        target.host + ":" + String(static_cast<unsigned long>(target.port)) +
+        "\r\nUser-Agent: " + String(getUserAgentString()) +
+        "\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: " +
+        String(static_cast<unsigned long>(body.length())) + "\r\nConnection: close\r\n\r\n";
+    const unsigned long start = millis();
+    SocketWriteDeadline deadline;
+    const int fd = client.fd();
+    if (!writeAudioUploadBuffer(fd, request.c_str(), request.length(), start, 5000, deadline) ||
+        !writeAudioUploadBuffer(fd, body.c_str(), body.length(), start, 5000, deadline))
+    {
+        result.reason = "log_auth_write_failed";
+        dropUploadClient(&client);
+        return false;
+    }
+    result.status = readLogHttpStatus(client, 5000);
+    if (result.status < 200 || result.status >= 300)
+    {
+        result.reason = "log_auth_http_error";
+        dropUploadClient(&client);
+        return false;
+    }
+    size_t headerBytes = 0, lineBytes = 0, bodyBytes = 0;
+    bool headersDone = false, closed = false, tooLarge = false;
+    const unsigned long receiveStart = millis();
+    while (millis() - receiveStart < 5000)
+    {
+        esp_task_wdt_reset();
+        if (!client.available())
+        {
+            if (!client.connected()) { closed = true; break; }
+            delay(10);
+            continue;
+        }
+        const int ch = client.read();
+        if (ch < 0) { delay(1); continue; }
+        if (!headersDone)
+        {
+            if (++headerBytes > 2048) { tooLarge = true; break; }
+            if (ch == '\n')
+            {
+                headersDone = lineBytes == 0;
+                lineBytes = 0;
+            }
+            else if (ch != '\r') ++lineBytes;
+            continue;
+        }
+        if (bodyBytes >= sizeof(uploadBuffer) - 1) { tooLarge = true; break; }
+        uploadBuffer[bodyBytes++] = static_cast<uint8_t>(ch);
+    }
+    dropUploadClient(&client);
+    if (tooLarge || !closed || !headersDone || !bodyBytes)
+    {
+        std::memset(uploadBuffer, 0, bodyBytes);
+        result.reason = tooLarge ? "log_auth_response_too_large" : "log_auth_response_incomplete";
+        return false;
+    }
+    uploadBuffer[bodyBytes] = 0;
+    // Ignore every response field except the credential. In particular, do not
+    // pass settings, clock, events or the token to the normal response handler.
+    StaticJsonDocument<128> filter;
+    filter["token"] = true;
+    filter["new_token"] = true;
+    StaticJsonDocument<192> doc;
+    const auto error = deserializeJson(doc, reinterpret_cast<char *>(uploadBuffer), bodyBytes,
+                                       DeserializationOption::Filter(filter));
+    const char *token = doc["new_token"] | "";
+    if (!*token) token = doc["token"] | "";
+    const size_t length = std::strlen(token);
+    bool valid = !error && length > 0 && length <= 512;
+    for (size_t i = 0; valid && i < length; ++i)
+    {
+        const unsigned char ch = token[i];
+        if (ch <= 32 || ch >= 127) valid = false;
+    }
+    if (valid) target.token = String(token);
+    // ArduinoJson parsed in place; clear the shared response scratch bytes.
+    std::memset(uploadBuffer, 0, bodyBytes + 1);
+    if (!valid || target.token.length() != length)
+    {
+        target.token = String();
+        result.reason = "log_auth_invalid_token";
+        return false;
+    }
+    return true;
+}
+
+// Uses the same bounded SD reads and nonblocking TCP writes as the WAV uploader.
+// An interrupted transfer never sends a final multipart boundary or records success.
+static bool uploadLogFileImpl(const String &path, bool automatic, LogUploadResult &result,
+                              ManualLogTarget *target = nullptr)
+{
+    ensureUploadResources();
+    if (!WiFi.isConnected() || (!target && !hasApiAuthToken()))
+    {
+        result.reason = "offline_or_no_token";
+        return false;
+    }
+    if (!target) ensureApiEndpoints();
+    LogUploadLock lock(automatic);
+    if (!lock.locked)
+    {
+        result.reason = "upload_busy";
+        return false;
+    }
+    if (!isStorageModeSdCard())
+    {
+        result.reason = "sd_unavailable";
+        return false;
+    }
+    if (automatic && (networkHandler_isUploadPaused() || uploadQueue_getPendingCount() || psramQueue_getPendingCount()))
+    {
+        result.reason = "audio_pending";
+        return false;
+    }
+
+    // Open and snapshot the size once. The closed daily log is immutable; for
+    // PUSHLOGS the current file can grow, but only the snapshot is transmitted.
+    sd_bus::SdFile logFile;
+    {
+        sd_bus::Guard guard(automatic ? 50 : SD_BUS_LOCK_TIMEOUT_MS);
+        if (!guard.locked())
+        {
+            result.reason = "sd_bus_timeout";
+            return false;
+        }
+        logFile = sd_bus::open(path, FILE_READ);
+        if (!logFile)
+        {
+            result.reason = "log_open_failed";
+            return false;
+        }
+        result.size = logFile.size();
+    }
+
+    String apiFilename = path.substring(path.lastIndexOf('/') + 1);
+    apiFilename.replace("-LOG.txt", ".LOG");
+    apiFilename.replace("-LOG.TXT", ".LOG");
+    apiFilename.replace(".txt", ".LOG");
+    apiFilename.replace(".TXT", ".LOG");
+    const String boundary = "----BoondockBoundary";
+    const String lineBreak = "\r\n";
+    const String &deviceId = getDeviceId();
+    const String macPart = "--" + boundary + lineBreak +
+        "Content-Disposition: form-data; name=\"mac_address\"" + lineBreak + lineBreak + deviceId + lineBreak;
+    const String filenamePart = "--" + boundary + lineBreak +
+        "Content-Disposition: form-data; name=\"filename\"" + lineBreak + lineBreak + apiFilename + lineBreak;
+    const String fileHeader = "--" + boundary + lineBreak +
+        "Content-Disposition: form-data; name=\"file\"; filename=\"" + apiFilename + "\"" + lineBreak +
+        "Content-Type: text/plain" + lineBreak + lineBreak;
+    const String closing = lineBreak + "--" + boundary + "--" + lineBreak;
+    const size_t contentLength = macPart.length() + filenamePart.length() + fileHeader.length() + result.size + closing.length();
+    const unsigned long start = millis();
+    const unsigned long bodyBudget = uploadBodyTimeoutMs(contentLength);
+    const unsigned long totalBudget = bodyBudget + 10000UL;
+    size_t order[kApiEndpointCount];
+    size_t count = 0;
+    if (target) { order[0] = 0; count = 1; }
+    else getHealthyEndpointIndices(order, kApiEndpointCount, count);
+    bool success = false;
+    for (size_t i = 0; i < count; ++i)
+    {
+        esp_task_wdt_reset();
+        if (millis() - start >= totalBudget)
+        {
+            result.reason = "log_total_timeout";
+            break;
+        }
+        const size_t idx = order[i];
+        const char *host = target ? target->host.c_str() : apiEndpointStates[idx].host;
+        const uint16_t port = target ? target->port : getUploadPort(idx);
+        if (!host || !*host || !port) continue;
+        if (!target && (!appSettings.upload.enabled[idx] || apiEndpointStates[idx].dead ||
+                        network_isCircuitBreakerOpen(idx))) continue;
+        if (automatic && (networkHandler_isUploadPaused() || uploadQueue_getPendingCount() || psramQueue_getPendingCount()))
+        {
+            result.reason = "audio_pending";
+            break;
+        }
+        // Local client as before: manual PUSHLOGS may run outside NetworkTask,
+        // which owns the shared event client. No parallel audio/log body buffer.
+        if (target && !target->token.length() && !bootstrapLogTarget(*target, result)) break;
+        // The bootstrap request is complete. Recheck priority before opening
+        // another socket (new audio may have completed in the meantime).
+        if (automatic && (networkHandler_isUploadPaused() || uploadQueue_getPendingCount() || psramQueue_getPendingCount()))
+        {
+            result.reason = "audio_pending";
+            break;
+        }
+        WiFiClient client;
+        result.status = 0;
+        const char *stage = nullptr;
+        // Explicit destinations must not change the normal cloud-path state.
+        const bool connected = target ? connectApiSocket(client, host, port, 3000, stage) == 0 :
+            connectWiFiClientWithRetry(client, host, port, "log_upload", 1, 3000);
+        if (!connected)
+        {
+            result.reason = "log_connect_failed";
+            dropUploadClient(&client);
+            continue;
+        }
+        const unsigned long bodyStart = millis();
+        const unsigned long used = bodyStart - start;
+        const unsigned long budget = used < totalBudget ? std::min(bodyBudget, totalBudget - used) : 0;
+        const int fd = client.fd();
+        SocketWriteDeadline deadline;
+        auto writePart = [&](const String &part) {
+            return writeAudioUploadBuffer(fd, part.c_str(), part.length(), bodyStart, budget, deadline);
+        };
+        const String request = "POST " + String(DEFAULT_LOG_UPLOAD_PATH) + " HTTP/1.1\r\n";
+        String headers = "Host: " + String(host) + ":" + String(port) + "\r\n";
+        headers += "User-Agent: " + String(getUserAgentString()) + "\r\n";
+        if (target)
+        {
+            headers += "Authorization: Bearer ";
+            headers += target->token;
+            headers += "\r\n";
+        }
+        else headers += getApiAuthorizationHeader();
+        headers += "Accept: application/json\r\n";
+        headers += "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n";
+        headers += "Content-Length: " + String(static_cast<unsigned long>(contentLength)) + "\r\n";
+        headers += "Connection: close\r\n\r\n";
+        const char *failure = nullptr;
+        bool localSdFailure = false;
+        if (!writePart(request) || !writePart(headers) || !writePart(macPart) ||
+            !writePart(filenamePart) || !writePart(fileHeader)) failure = "log_header_write_failed";
+        size_t sent = 0;
+        size_t burstBytes = 0;
+        unsigned long burstStart = millis();
+        constexpr size_t kBurstBytes = 2 * sizeof(uploadBuffer);
+        while (!failure && sent < result.size)
+        {
+            esp_task_wdt_reset();
+            if (burstBytes == kBurstBytes)
+            {
+                const unsigned long elapsed = millis() - burstStart;
+                if (elapsed < 20) delay(20 - elapsed);
+                burstBytes = 0;
+                burstStart = millis();
+            }
+            const size_t want = std::min({result.size - sent, sizeof(uploadBuffer), kBurstBytes - burstBytes});
+            size_t got = 0;
+            failure = readAudioUploadChunk(logFile, path.c_str(), sent, uploadBuffer, want, bodyStart, budget, got);
+            if (failure || got == 0 || got > want)
+            {
+                if (!failure) failure = "log_short_read";
+                localSdFailure = true;
+                break;
+            }
+            if (!writeAudioUploadBuffer(fd, uploadBuffer, got, bodyStart, budget, deadline))
+            {
+                failure = "log_tcp_write_failed";
+                break;
+            }
+            sent += got;
+            burstBytes += got;
+        }
+        if (!failure && sent != result.size) failure = "log_incomplete_body";
+        if (!failure && !writePart(closing)) failure = "log_trailer_write_failed";
+        if (!failure)
+        {
+            const unsigned long elapsed = millis() - start;
+            result.status = elapsed < totalBudget ? readLogHttpStatus(client, std::min(10000UL, totalBudget - elapsed)) : 0;
+            if (result.status >= 200 && result.status < 300) success = true;
+            else failure = result.status ? "log_http_error" : "log_response_timeout_or_invalid";
+        }
+        dropUploadClient(&client);
+        if (success)
+        {
+            result.reason = "ok";
+            break;
+        }
+        result.reason = failure ? failure : "log_upload_failed";
+        // A log-specific HTTP failure must not disable otherwise working audio
+        // endpoints. A local SD error cannot be cured by trying another server.
+        if (localSdFailure) break;
+    }
+    logFile.close();
+    return success;
+}
+
+static uint32_t dailyLogOffsetSeconds(const char *mac)
+{
+    const size_t len = std::strlen(mac);
+    return len >= 4 ? static_cast<uint32_t>(std::strtoul(mac + len - 4, nullptr, 16) % 3600UL) : 0;
+}
+
+static bool dailyLogPath(uint32_t day, char *path, size_t capacity)
+{
+    const time_t epoch = static_cast<time_t>(static_cast<uint64_t>(day) * kLogDaySeconds);
+    struct tm utc = {};
+    if (!gmtime_r(&epoch, &utc)) return false;
+    const int n = std::snprintf(path, capacity, "/logs/%04d/%02d/%04d-%02d-%02d-LOG.txt",
+        utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday);
+    return n > 0 && static_cast<size_t>(n) < capacity;
+}
+
+static bool logUploadMemoryReady()
+{
+    return heap_caps_get_free_size(MALLOC_CAP_DMA) >= kLogMinDmaFree &&
+           heap_caps_get_largest_free_block(MALLOC_CAP_DMA) >= kLogMinDmaBlock &&
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= kLogMinInternalFree;
+}
+
+static bool readLogCursor(uint32_t &day)
+{
+    Preferences prefs;
+    if (!nvs_openNamespace(NvsNamespace::LOGS, false, prefs)) return false;
+    const NvsResult rc = nvs_readUInt(prefs, kLogCursorKey, 0, day);
+    nvs_closeNamespace(prefs);
+    return rc == NvsResult::SUCCESS || rc == NvsResult::ERROR_KEY_NOT_FOUND;
+}
+
+static bool writeLogCursor(uint32_t day)
+{
+    Preferences prefs;
+    if (!nvs_openNamespace(NvsNamespace::LOGS, false, prefs)) return false;
+    const bool ok = nvs_writeUInt(prefs, kLogCursorKey, day) == NvsResult::SUCCESS;
+    nvs_closeNamespace(prefs);
+    return ok;
+}
+
+static void reportDailyLog(const char *path, bool ok, const LogUploadResult &result, unsigned long elapsed,
+                           bool manual = false, int endpoint = -1)
+{
+    StaticJsonDocument<448> doc;
+    doc["tm"] = getFormattedTimeWithTimezone();
+    doc["ty"] = "event";
+    doc["ev"] = ok ? "log_upload_success" : "log_upload_failed";
+    doc["file"] = path;
+    doc["size"] = result.size;
+    doc["elapsed"] = elapsed;
+    doc["http"] = result.status;
+    doc["manual"] = manual;
+    doc["endpoint"] = endpoint;
+    doc["reason"] = result.reason;
+    doc["mc"] = getDeviceId();
+    doc["si"] = getSessionId();
+    String json;
+    serializeJson(doc, json);
+    serialWriteJsonAtomic(json);
+}
+} // namespace
+
 bool uploadLogFile(const String &logFilePath)
 {
-	ensureUploadResources();
+    LogUploadResult result;
+    return uploadLogFileImpl(logFilePath, false, result);
+}
 
-	if (!WiFi.isConnected() || !hasApiAuthToken())
-	{
-		return false;
-	}
+bool network_isLogUploading()
+{
+    return g_logUploading.load();
+}
 
-	ensureApiEndpoints();
+namespace {
+// One slot, no queue allocation. SerialTask publishes only a small descriptor;
+// NetworkTask owns the descriptor and temporary credential until completion.
+enum class ManualLogState : uint8_t { Idle, Writing, Ready };
+std::atomic<ManualLogState> g_manualLogState{ManualLogState::Idle};
+struct ManualLogJob
+{
+    uint32_t next = 0;
+    uint32_t end = 0;
+    uint32_t uploaded = 0;
+    uint32_t checkedMonth = 0;
+    int endpoint = -1;
+    bool all = false;
+};
+ManualLogJob g_manualLogJob;
+ManualLogTarget g_manualLogTarget;
+constexpr uint32_t kEarliestLogDay = 18628; // 2021-01-01, earliest valid firmware clock
 
-	if (uploadMutex != nullptr)
-	{
-		g_mutexMetrics.totalAttempts++;
-		if (xSemaphoreTake(uploadMutex, pdMS_TO_TICKS(5000)) != pdTRUE)
-		{
-			g_mutexMetrics.timeoutCount++;
-			g_mutexMetrics.lastTimeoutMs = millis();
-			g_mutexMetrics.consecutiveTimeouts++;
+static uint32_t daysBeforeYear(uint32_t year)
+{
+    const uint32_t y = year - 1;
+    return 365 * y + y / 4 - y / 100 + y / 400;
+}
 
-			// Calculate timeout rate
-			if (g_mutexMetrics.totalAttempts > 0)
-			{
-				g_mutexMetrics.timeoutRate = static_cast<float>(g_mutexMetrics.timeoutCount) /
-											 static_cast<float>(g_mutexMetrics.totalAttempts);
-			}
+static uint32_t monthDays(uint32_t year, uint32_t month)
+{
+    constexpr uint8_t lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    return lengths[month - 1] + (month == 2 && leap ? 1 : 0);
+}
 
-			return false;
-		}
-		else
-		{
-			g_mutexMetrics.successCount++;
-			g_mutexMetrics.consecutiveTimeouts = 0;
+// Validate the date before calculating a UTC epoch day; no local timezone or
+// mktime normalization of invalid dates (e.g. 2026-02-30).
+static bool parseLogDate(const char *text, uint32_t &day)
+{
+    if (std::strlen(text) != 10 || text[4] != '-' || text[7] != '-') return false;
+    for (size_t i = 0; i < 10; ++i)
+        if (i != 4 && i != 7 && (text[i] < '0' || text[i] > '9')) return false;
+    const uint32_t year = (text[0]-'0')*1000 + (text[1]-'0')*100 + (text[2]-'0')*10 + text[3]-'0';
+    const uint32_t month = (text[5]-'0')*10 + text[6]-'0';
+    const uint32_t date = (text[8]-'0')*10 + text[9]-'0';
+    if (year < 2021 || month < 1 || month > 12 || date < 1 || date > monthDays(year, month)) return false;
+    day = daysBeforeYear(year) - daysBeforeYear(1970) + date - 1;
+    for (uint32_t m = 1; m < month; ++m) day += monthDays(year, m);
+    return true;
+}
 
-			// Calculate timeout rate
-			if (g_mutexMetrics.totalAttempts > 0)
-			{
-				g_mutexMetrics.timeoutRate = static_cast<float>(g_mutexMetrics.timeoutCount) /
-											 static_cast<float>(g_mutexMetrics.totalAttempts);
-			}
-		}
-	}
+static bool logArg(const char *&p, char *out, size_t capacity)
+{
+    while (*p == ' ' || *p == '\t') ++p;
+    size_t n = 0;
+    while (*p && *p != ' ' && *p != '\t')
+    {
+        if (n + 1 >= capacity) return false;
+        char ch = *p++;
+        out[n++] = ch >= 'A' && ch <= 'Z' ? ch + ('a'-'A') : ch;
+    }
+    out[n] = 0;
+    return true;
+}
 
-	bool overallResult = false;
+static const char *parseManualLogArgs(const char *args, uint32_t today, ManualLogJob &job)
+{
+    char date[11], endpoint[2];
+    if (!args || !logArg(args, date, sizeof(date)) || !logArg(args, endpoint, sizeof(endpoint)))
+        return "usage: PUSHLOGS [today|yesterday|YYYY-MM-DD|all] [0-3]";
+    while (*args == ' ' || *args == '\t') ++args;
+    if (*args) return "usage: PUSHLOGS [today|yesterday|YYYY-MM-DD|all] [0-3]";
+    if (date[0] >= '0' && date[0] <= '3' && !date[1] && !endpoint[0])
+    {
+        endpoint[0] = date[0]; endpoint[1] = 0; date[0] = 0;
+    }
+    if (endpoint[0])
+    {
+        if (endpoint[0] < '0' || endpoint[0] > '3') return "endpoint must be 0-3";
+        job.endpoint = endpoint[0] - '0';
+    }
+    job.end = today;
+    if (!date[0] || std::strcmp(date, "today") == 0) job.next = today;
+    else if (std::strcmp(date, "yesterday") == 0) job.next = today - 1;
+    else if (std::strcmp(date, "all") == 0) { job.next = kEarliestLogDay; job.all = true; }
+    else if (!parseLogDate(date, job.next)) return "invalid UTC log date";
+    if (job.next < kEarliestLogDay || job.next > today) return "log date out of range";
+    if (!job.all) job.end = job.next;
+    return nullptr;
+}
 
-	// Only upload logs if SD card is available
-	if (!isStorageModeSdCard())
-	{
-		if (uploadMutex != nullptr)
-		{
-			xSemaphoreGive(uploadMutex);
-		}
-		return false;
-	}
+static void finishManualLogJob(const char *reason)
+{
+    // Release the job-only token; never overwrite normal device auth or NVS.
+    g_manualLogTarget = ManualLogTarget{};
+    StaticJsonDocument<384> doc;
+    doc["tm"] = getFormattedTimeWithTimezone();
+    doc["ty"] = "event";
+    doc["ev"] = reason ? "log_upload_job_failed" : "log_upload_job_complete";
+    doc["reason"] = reason ? reason : "ok";
+    doc["endpoint"] = g_manualLogJob.endpoint;
+    doc["uploaded"] = g_manualLogJob.uploaded;
+    doc["mc"] = getDeviceId();
+    doc["si"] = getSessionId();
+    String json;
+    serializeJson(doc, json);
+    serialWriteJsonAtomic(json);
+    g_manualLogState.store(ManualLogState::Idle, std::memory_order_release);
+}
+} // namespace
 
-	// Check if log file exists
-	if (!sd_bus::exists(logFilePath))
-	{
-		if (uploadMutex != nullptr)
-		{
-			xSemaphoreGive(uploadMutex);
-		}
-		return false;
-	}
+const char *network_queueLogUpload(const char *args)
+{
+    const time_t now = time(nullptr);
+    if (!timeKeeper().timeIsValid() || !isEpochValid(now)) return "time not synced";
+    if (!isStorageModeSdCard()) return "SD card not available";
+    ManualLogJob job;
+    const char *error = parseManualLogArgs(args, static_cast<uint32_t>(now / kLogDaySeconds), job);
+    if (error) return error;
+    ManualLogState expected = ManualLogState::Idle;
+    if (!g_manualLogState.compare_exchange_strong(expected, ManualLogState::Writing))
+        return "a log upload job is already queued";
+    g_manualLogJob = job;
+    g_manualLogState.store(ManualLogState::Ready, std::memory_order_release);
+    return nullptr;
+}
 
-	// Check file size first
-	sd_bus::SdFile fileProbe = sd_bus::open(logFilePath, FILE_READ);
-	if (!fileProbe)
-	{
-		if (uploadMutex != nullptr)
-		{
-			xSemaphoreGive(uploadMutex);
-		}
-		return false;
-	}
+// Return true while a manual job owns the log-upload slot. Audio/events are
+// serviced before this function, and a busy queue or low memory defers work.
+bool network_serviceManualLogs()
+{
+    const auto state = g_manualLogState.load(std::memory_order_acquire);
+    if (state == ManualLogState::Idle) return false;
+    if (state != ManualLogState::Ready) return true;
+    static uint32_t lastCheck = 0;
+    const uint32_t nowMs = millis();
+    if (static_cast<uint32_t>(nowMs - lastCheck) < 500) return true;
+    lastCheck = nowMs;
+    auto &job = g_manualLogJob;
+    if (!isWiFiConnected() || !isStorageModeSdCard() || !logUploadMemoryReady() ||
+        networkHandler_isUploadPaused() || uploadQueue_getPendingCount() || psramQueue_getPendingCount()) return true;
+    if (job.endpoint < 0)
+    {
+        if (!hasApiAuthToken() || !network_canUploadAudio()) return true;
+        const QueueHandle_t queue = eventQueue.load();
+        if (queue && uxQueueMessagesWaiting(queue)) return true;
+    }
+    const time_t now = time(nullptr);
+    if (!timeKeeper().timeIsValid() || !isEpochValid(now)) return true;
+    const uint32_t today = static_cast<uint32_t>(now / kLogDaySeconds);
+    if (job.next > job.end) { finishManualLogJob(nullptr); return true; }
+    if (job.next > today) return true; // clock was corrected backwards
+    if (job.endpoint >= 0 && !g_manualLogTarget.host.length())
+    {
+        // Do not use fallback hosts, enabled flags or normal endpoint health.
+        // Snapshot the configured destination for the entire manual job.
+        const char *host = appSettings.upload.apiHosts[job.endpoint];
+        const uint16_t port = getUploadPort(job.endpoint);
+        if (!host || !*host || !port) { finishManualLogJob("log_endpoint_not_configured"); return true; }
+        for (const char *p = host; *p; ++p)
+            if (static_cast<unsigned char>(*p) <= 32 || static_cast<unsigned char>(*p) >= 127)
+            { finishManualLogJob("log_endpoint_invalid_host"); return true; }
+        g_manualLogTarget.host = String(host);
+        if (!g_manualLogTarget.host.length()) { finishManualLogJob("log_endpoint_no_memory"); return true; }
+        g_manualLogTarget.port = port;
+    }
+    char path[64];
+    if (!dailyLogPath(job.next, path, sizeof(path))) { finishManualLogJob("log_invalid_path"); return true; }
+    if (job.all)
+    {
+        // Probe each month at most once. Skip nonexistent months in one step,
+        // then probe only one day per service call. No retained directory handle.
+        const time_t epoch = static_cast<time_t>(static_cast<uint64_t>(job.next) * kLogDaySeconds);
+        struct tm utc = {};
+        if (!gmtime_r(&epoch, &utc)) { finishManualLogJob("log_invalid_date"); return true; }
+        const uint32_t month = static_cast<uint32_t>(utc.tm_year + 1900) * 12 + utc.tm_mon;
+        if (job.checkedMonth != month)
+        {
+            char directory[64];
+            const int n = std::snprintf(directory, sizeof(directory), "/logs/%04d/%02d", utc.tm_year + 1900, utc.tm_mon + 1);
+            if (n <= 0 || static_cast<size_t>(n) >= sizeof(directory))
+            { finishManualLogJob("log_invalid_path"); return true; }
+            const auto status = sd_bus::pathStatus(directory);
+            if (status == sd_bus::PathStatus::Error) { finishManualLogJob("log_sd_path_error"); return true; }
+            job.checkedMonth = month;
+            if (status == sd_bus::PathStatus::Missing)
+                job.next += monthDays(utc.tm_year + 1900, utc.tm_mon + 1) - utc.tm_mday + 1;
+            return true;
+        }
+    }
+    const auto status = sd_bus::pathStatus(path);
+    if (status == sd_bus::PathStatus::Missing && job.all) { ++job.next; return true; }
+    if (status != sd_bus::PathStatus::Present)
+    {
+        finishManualLogJob(status == sd_bus::PathStatus::Missing ? "log_not_found" : "log_sd_path_error");
+        return true;
+    }
+    // For past dates ensure the logger has rotated before reading. Today's
+    // explicit request retains the existing current-file snapshot semantics.
+    if (job.next < today && !logger_prepareClosedLog(path)) return true;
+    LogUploadResult result;
+    const unsigned long start = millis();
+    const bool ok = uploadLogFileImpl(String(path), true, result,
+        job.endpoint >= 0 ? &g_manualLogTarget : nullptr);
+    if (!ok && (std::strcmp(result.reason, "upload_busy") == 0 ||
+                std::strcmp(result.reason, "audio_pending") == 0)) return true;
+    reportDailyLog(path, ok, result, millis() - start, true, job.endpoint);
+    if (!ok) { finishManualLogJob(result.reason); return true; }
+    ++job.uploaded;
+    ++job.next;
+    if (job.next > job.end) finishManualLogJob(nullptr);
+    return true;
+}
 
-	size_t fileSize = fileProbe.size();
-	fileProbe.close();
+// Called only by NetworkTask, after servicing audio and standalone events.
+// No SD traversal or repeated NVS reads while waiting for the daily slot.
+void network_serviceDailyLogs()
+{
+    static uint32_t lastCheck = 0;
+    static uint32_t waitMs = 0;
+    static bool loaded = false;
+    static uint32_t cursor = 0;
+    static uint32_t pendingCommit = 0;
+    static const uint32_t slot = dailyLogOffsetSeconds(getDeviceId().c_str());
+    const uint32_t nowMs = millis();
+    if (waitMs && static_cast<uint32_t>(nowMs - lastCheck) < waitMs) return;
+    lastCheck = nowMs;
+    waitMs = kLogPollMs;
+    if (!timeKeeper().timeIsValid()) return;
+    const time_t now = time(nullptr);
+    if (!isEpochValid(now)) return;
+    const uint32_t today = static_cast<uint32_t>(now / kLogDaySeconds);
+    if (today <= kLogDiscoveryDays + 1 || static_cast<uint32_t>(now % kLogDaySeconds) < slot) return;
+    if (loaded && !pendingCommit && cursor >= today - 1) return;
+    if (!isWiFiConnected() || !hasApiAuthToken() || !isStorageModeSdCard() ||
+        networkHandler_isUploadPaused() || !network_canUploadAudio() ||
+        uploadQueue_getPendingCount() || psramQueue_getPendingCount() || !logUploadMemoryReady()) return;
+    const QueueHandle_t queue = eventQueue.load();
+    if (queue && uxQueueMessagesWaiting(queue)) return;
 
-	if (fileSize == 0)
-	{
-		if (uploadMutex != nullptr)
-		{
-			xSemaphoreGive(uploadMutex);
-		}
-		return false;
-	}
-
-	// Extract filename from path (e.g., "2025-11-16-LOG.txt" from "/logs/2025/11/2025-11-16-LOG.txt")
-	String filename = logFilePath.substring(logFilePath.lastIndexOf('/') + 1);
-	if (filename.isEmpty())
-	{
-		filename = "log.txt";
-	}
-
-	// Convert filename format from "2025-11-16-LOG.txt" to "2025-11-16.LOG" as expected by API
-	String apiFilename = filename;
-	apiFilename.replace("-LOG.txt", ".LOG");
-	apiFilename.replace("-LOG.TXT", ".LOG");
-	apiFilename.replace(".txt", ".LOG");
-	apiFilename.replace(".TXT", ".LOG");
-
-	const String boundary = "----BoondockBoundary";
-	const String lineBreak = "\r\n";
-	const String &deviceId = getDeviceId();
-
-	// Build multipart form data
-	String macPart = "--" + boundary + lineBreak +
-					 "Content-Disposition: form-data; name=\"mac_address\"" + lineBreak + lineBreak +
-					 deviceId + lineBreak;
-
-	String filenamePart = "--" + boundary + lineBreak +
-						  "Content-Disposition: form-data; name=\"filename\"" + lineBreak + lineBreak +
-						  apiFilename + lineBreak;
-
-	String fileHeader = "--" + boundary + lineBreak +
-						"Content-Disposition: form-data; name=\"file\"; filename=\"" + apiFilename + "\"" + lineBreak +
-						"Content-Type: text/plain" + lineBreak + lineBreak;
-
-	String closing = lineBreak + "--" + boundary + "--" + lineBreak;
-
-	// Calculate content length
-	const size_t contentLength = macPart.length() + filenamePart.length() + fileHeader.length() + fileSize + closing.length();
-
-	size_t logOrder[kApiEndpointCount];
-	size_t logOrderCount = 0;
-	getHealthyEndpointIndices(logOrder, kApiEndpointCount, logOrderCount);
-
-	for (size_t li = 0; li < logOrderCount; ++li)
-	{
-		size_t idx = logOrder[li];
-		ApiEndpointState &endpoint = apiEndpointStates[idx];
-		if (!appSettings.upload.enabled[idx] || endpoint.dead || endpoint.host == nullptr || std::strlen(endpoint.host) == 0)
-		{
-			continue;
-		}
-
-		WiFiClient plainClient;
-		WiFiClient *clientPtr = &plainClient;
-
-		// Get per-endpoint port
-		uint16_t endpointPort = getUploadPort(idx);
-		if (endpointPort == 0)
-		{
-			// Port must be specified - skip this endpoint
-			continue;
-		}
-
-		// Reopen log file for this endpoint attempt
-		sd_bus::SdFile logFile = sd_bus::open(logFilePath, FILE_READ);
-		if (!logFile)
-		{
-			continue;
-		}
-
-		bool attemptSuccess = true;
-		String attemptError;
-		const unsigned long attemptStartMs = millis();
-
-		if (!connectWiFiClientWithRetry(*clientPtr, endpoint.host, endpointPort, "log_upload", 1, 3000))
-		{
-			attemptSuccess = false;
-			attemptError = "upload_server_unreachable";
-		}
-		else
-		{
-			String uploadUrl = String(DEFAULT_LOG_UPLOAD_PATH);
-			String hostHeader = String(endpoint.host) + ":" + String(endpointPort);
-
-			String requestLine = "POST " + uploadUrl + " HTTP/1.1";
-			String headers = "Host: " + hostHeader + "\r\n";
-			headers += "User-Agent: " + String(getUserAgentString()) + "\r\n";
-			headers += getApiAuthorizationHeader();
-			headers += "Accept: application/json\r\n";
-			headers += "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n";
-			headers += "Content-Length: " + String(static_cast<unsigned long>(contentLength)) + "\r\n";
-			headers += "Connection: close\r\n";
-
-			clientPtr->print(requestLine + "\r\n");
-			clientPtr->print(headers);
-			clientPtr->print("\r\n");
-
-			clientPtr->print(macPart);
-			clientPtr->print(filenamePart);
-			clientPtr->print(fileHeader);
-
-			// Upload log file data
-			size_t bytesRead = 0;
-			while ((bytesRead = logFile.read(uploadBuffer, sizeof(uploadBuffer))) > 0)
-			{
-				if (!writeUploadBuffer(clientPtr, uploadBuffer, bytesRead))
-				{
-					attemptSuccess = false;
-					attemptError = "tcp_write_failed";
-					break;
-				}
-			}
-
-			clientPtr->print(closing);
-
-			unsigned long responseTimer = millis();
-			String response;
-			while ((millis() - responseTimer) < 10000) // 10 second timeout for log upload
-			{
-				while (clientPtr->available())
-				{
-					char c = static_cast<char>(clientPtr->read());
-					response += c;
-					responseTimer = millis();
-				}
-
-				if (!clientPtr->connected() && clientPtr->available() == 0)
-				{
-					break;
-				}
-
-				delay(10);
-			}
-
-			if (response.isEmpty())
-			{
-				attemptSuccess = false;
-				attemptError = "empty_response";
-			}
-			else
-			{
-				int statusCode = 0;
-				int firstSpace = response.indexOf(' ');
-				if (firstSpace >= 0)
-				{
-					int secondSpace = response.indexOf(' ', firstSpace + 1);
-					if (secondSpace > firstSpace)
-					{
-						statusCode = response.substring(firstSpace + 1, secondSpace).toInt();
-					}
-				}
-
-				if (statusCode < 200 || statusCode >= 300)
-				{
-					attemptSuccess = false;
-					attemptError = statusCode == 0 ? "invalid_status" : String("http_") + statusCode;
-				}
-				else
-				{
-					// Success
-					overallResult = true;
-
-					// Close file before breaking out of loop
-					if (logFile)
-					{
-						logFile.close();
-					}
-
-					break; // Success on first endpoint, no need to try others
-				}
-			}
-		}
-
-		if (logFile)
-		{
-			logFile.close();
-		}
-
-		if (clientPtr != nullptr)
-		{
-			clientPtr->stop();
-		}
-
-		const unsigned long responseTimeMs = millis() - attemptStartMs;
-		network_recordEndpointRequest(idx, attemptSuccess, responseTimeMs);
-		network_updateEndpointHealthScore(idx);
-
-		if (!attemptSuccess)
-		{
-			endpoint.failureCount++;
-			bool markedDead = false;
-			if (endpoint.failureCount >= kApiFailureThreshold)
-			{
-				endpoint.dead = true;
-				endpoint.markedDeadAtMs = millis(); // Record when endpoint was marked dead
-				markedDead = true;
-				// Report dead endpoint to Serial (always JSON format)
-				String message = "Endpoint marked DEAD: ";
-				message += (endpoint.host ? endpoint.host : "(null)");
-				message += " (failures=";
-				message += String(static_cast<unsigned>(endpoint.failureCount));
-				message += ")";
-				Serial.print("{\"ty\":\"error\",\"mc\":\"");
-				Serial.print(getDeviceId());
-				Serial.print("\",\"si\":\"");
-				Serial.print(getSessionId());
-				Serial.print("\",\"ms\":\"");
-				// Escape JSON special characters
-				for (size_t i = 0; i < message.length(); ++i)
-				{
-					char c = message.charAt(i);
-					if (c == '"' || c == '\\')
-					{
-						Serial.print('\\');
-					}
-					Serial.print(c);
-				}
-				Serial.println("\"}");
-			}
-
-			if (attemptError.isEmpty())
-			{
-				attemptError = "unknown";
-			}
-		}
-
-		if (!attemptSuccess && li + 1 < logOrderCount)
-		{
-			delayAfterEndpointFailure(idx);
-		}
-	}
-
-	if (uploadMutex != nullptr)
-	{
-		xSemaphoreGive(uploadMutex);
-	}
-
-	return overallResult;
+    const uint32_t retryMs = kLogRetryMs + (slot % 60) * 1000;
+    if (!loaded)
+    {
+        if (!readLogCursor(cursor))
+        {
+            waitMs = retryMs;
+            return;
+        }
+        loaded = true;
+        // Bounded first-install discovery: probe at most the previous 30 UTC
+        // dates, one per service call. Subsequently keep the durable cursor.
+        if (cursor == 0) pendingCommit = today - kLogDiscoveryDays - 1;
+    }
+    if (pendingCommit)
+    {
+        if (!writeLogCursor(pendingCommit))
+        {
+            waitMs = retryMs;
+            return;
+        }
+        cursor = pendingCommit;
+        pendingCommit = 0;
+    }
+    if (cursor >= today - 1) return;
+    const uint32_t candidate = cursor + 1;
+    char path[64];
+    if (!dailyLogPath(candidate, path, sizeof(path)))
+    {
+        waitMs = retryMs;
+        return;
+    }
+    const sd_bus::PathStatus status = sd_bus::pathStatus(path);
+    if (status == sd_bus::PathStatus::Error)
+    {
+        waitMs = retryMs;
+        return;
+    }
+    if (status == sd_bus::PathStatus::Present)
+    {
+        if (!logger_prepareClosedLog(path)) return;
+        LogUploadResult result;
+        const unsigned long start = millis();
+        const bool ok = uploadLogFileImpl(String(path), true, result);
+        lastCheck = millis();
+        if (!ok && (std::strcmp(result.reason, "upload_busy") == 0 ||
+                    std::strcmp(result.reason, "audio_pending") == 0)) return;
+        reportDailyLog(path, ok, result, millis() - start);
+        if (!ok)
+        {
+            waitMs = retryMs;
+            return;
+        }
+    }
+    // Advance only after a complete 2xx upload or a confirmed missing date.
+    // Retain the in-RAM commit if NVS is temporarily unavailable; after reboot
+    // a duplicate successful upload is safe on Edge (same deterministic path).
+    pendingCommit = candidate;
+    if (writeLogCursor(pendingCommit))
+    {
+        cursor = pendingCommit;
+        pendingCommit = 0;
+    }
+    else
+        waitMs = retryMs;
 }
 
 // Push full settings JSON to the API server using multipart/form-data:

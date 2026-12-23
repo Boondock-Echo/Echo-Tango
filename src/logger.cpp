@@ -766,6 +766,22 @@ void logger_tick()
     xSemaphoreGive(g_logMutex);
 }
 
+bool logger_prepareClosedLog(const char *path)
+{
+    if (!g_initialized || g_logMutex == nullptr || path == nullptr)
+        return false;
+    if (xSemaphoreTake(g_logMutex, pdMS_TO_TICKS(5)) != pdTRUE)
+        return false;
+
+    // Normally the logger has already rotated. Only touch the SD card if the
+    // requested old log is still the current log, and release before TCP I/O.
+    bool ready = std::strcmp(g_currentLogPath.c_str(), path) != 0;
+    if (!ready)
+        ready = ensureLogFileLocked() && std::strcmp(g_currentLogPath.c_str(), path) != 0;
+    xSemaphoreGive(g_logMutex);
+    return ready;
+}
+
 void logger_flush()
 {
     if (!g_initialized || g_logMutex == nullptr)

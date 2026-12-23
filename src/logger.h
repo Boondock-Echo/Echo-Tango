@@ -28,6 +28,8 @@ void logger_tick();
 
 // Forces a flush of any buffered log data to storage.
 void logger_flush();
+// Ensure a previous UTC day's log is not still open before transferring it.
+bool logger_prepareClosedLog(const char *path);
  
 void logFatalf(const char *format, ...);
   
