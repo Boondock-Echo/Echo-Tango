@@ -2394,14 +2394,11 @@ bool settings_save()
         }
     }
     
-    // Send settings updated event if save was successful
-    if (ok)
+    // Queue a push only after a successful local NVS save.
+    // Server-originated updates already suppress setting change events.
+    if (ok && !g_suppressSettingChangeEvents)
     {
-        DynamicJsonDocument eventData(256);
-        eventData["message"] = "Settings updated";
-        String eventMessage;
-        serializeJson(eventData, eventMessage);
-        // sendEvent("settings_updated", eventMessage);
+        health_requestSettingsPush();
     }
     
     return ok;

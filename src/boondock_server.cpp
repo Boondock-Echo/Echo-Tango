@@ -2286,8 +2286,7 @@ static void handleMainAudioSave()
         return;
     }
     
-    // Let maintenance push the settings without blocking the local HTTP server.
-    health_requestSettingsPush();
+    // settings_save() has already queued the background push.
     DynamicJsonDocument responseDoc(128);
     responseDoc["saved"] = true;
     responseDoc["pushed"] = false;
