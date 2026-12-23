@@ -166,11 +166,10 @@ struct Value {
     const char *operator|(const char *fallback) const{return value?value:fallback;}
 };
 template<size_t N> struct StaticJsonDocument {
-    string tokenValue, newTokenValue;
+    string tokenValue;
     Value operator[](const char *key){
         string k(key);
         if(k=="token"&&!tokenValue.empty())return {tokenValue.c_str()};
-        if(k=="new_token"&&!newTokenValue.empty())return {newTokenValue.c_str()};
         return {};
     }
 };
@@ -184,7 +183,7 @@ template<size_t N> static bool deserializeJson(StaticJsonDocument<N> &doc,char *
         pos+=key.size()+4;auto end=body.find('"',pos);
         return end==string::npos?string():body.substr(pos,end-pos);
     };
-    doc.tokenValue=get("token");doc.newTokenValue=get("new_token");return false;
+    doc.tokenValue=get("token");return false;
 }
 template<class T> static void serializeJson(const T&,String&){}
 static void serialWriteJsonAtomic(const String&){}

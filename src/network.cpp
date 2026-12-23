@@ -2593,12 +2593,10 @@ static bool bootstrapLogTarget(ManualLogTarget &target, LogUploadResult &result)
     // pass settings, clock, events or the token to the normal response handler.
     StaticJsonDocument<128> filter;
     filter["token"] = true;
-    filter["new_token"] = true;
     StaticJsonDocument<192> doc;
     const auto error = deserializeJson(doc, reinterpret_cast<char *>(uploadBuffer), bodyBytes,
                                        DeserializationOption::Filter(filter));
-    const char *token = doc["new_token"] | "";
-    if (!*token) token = doc["token"] | "";
+    const char *token = doc["token"] | "";
     const size_t length = std::strlen(token);
     bool valid = !error && length > 0 && length <= 512;
     for (size_t i = 0; valid && i < length; ++i)
@@ -4132,7 +4130,7 @@ static bool runEventSendForEntry(EventQueueEntry &entry)
 					if (jsonError == DeserializationError::Ok)
 					{
 						const JsonObjectConst responseObj = responseDoc.as<JsonObjectConst>();
-						const char *authToken = (responseObj["new_token"] | responseObj["token"]) | "";
+						const char *authToken =  responseObj["token"] | "";
 						if (authToken[0] != '\0')
 						{
 							if (setApiAuthToken(authToken))
